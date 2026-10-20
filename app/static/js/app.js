@@ -25,14 +25,19 @@ function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': 
   ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
   ['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
   drop.addEventListener('drop', e => add(e.dataTransfer.files));
-  // «Дополнительно» свернуто: если профиль или режим выбраны не «как в настройках» или заполнена строка в шапку
-  // отчета, рядом с заголовком — «изменено»
+  // «Дополнительно» свернуто: если значение поля отличается от предложенного страницей (автор, отдел, тип, профиль,
+  // режим, строка в шапку отчета), рядом с заголовком — «изменено»
   const more = $('#upmore'), mark = $('#upmore-changed');
   if (more && mark) {
-    const sel = $$('select, input', more);
-    const upd = () => { mark.hidden = !sel.some(s => s.value.trim()); };
-    sel.forEach(s => { s.addEventListener('change', upd); s.addEventListener('input', upd); });
+    const fields = $$('select, input', more);
+    const initial = el => el.tagName === 'SELECT'
+      ? ((Array.from(el.options).find(o => o.defaultSelected) || el.options[0] || {}).value || '')
+      : el.defaultValue;
+    const upd = () => { mark.hidden = !fields.some(el => !el.disabled && el.value.trim() !== initial(el).trim()); };
+    fields.forEach(el => { el.addEventListener('change', upd); el.addEventListener('input', upd); });
     upd();                                       // браузер мог восстановить выбор при возврате на страницу
+    // обязательное поле (автор) не заполнено — раздел раскрывается, чтобы браузер показал подсказку у поля
+    more.addEventListener('invalid', () => { more.open = true; }, true);
   }
   $('#upform').addEventListener('submit', e => {
     e.preventDefault();
