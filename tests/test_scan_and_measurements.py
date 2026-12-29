@@ -49,6 +49,8 @@ def test_scan_with_footer_still_gets_ocr(tmp_path, monkeypatch, footer, technica
 @pytest.mark.parametrize("technical,ocr_enabled,noise", [
     (True, False, ""), (False, False, ""), (True, True, ""), (True, True, "ЕJ"),
     (True, True, "Страница 1"), (True, True, "Принципиальные схемы"),
+    (True, True, "TAT =: - TTA рЕ 7 ЕЕм= а А о £74 Vf [FA — : =. — —// - SS ЕЕЁЕЕЕ $ WZ"),
+    (True, True, "ЕЕЕЕЕЕ"),
 ])
 def test_footer_or_noise_alone_cannot_pass_approval(tmp_path, monkeypatch, technical, ocr_enabled, noise):
     _scan(tmp_path, "Принципиальные схемы")
@@ -101,7 +103,8 @@ def test_scan_annotation_explains_the_change_without_copying_ocr_errors(tmp_path
     assert corrected["fix"] in edits.explanation(corrected)
 
 
-@pytest.mark.parametrize("text", ["1200 3450", "100 мм", "100 В", "3.5кВт"])
+@pytest.mark.parametrize("text", ["1200 3450", "100 мм", "100 В", "3.5кВт", "ТУ 27.51.25-010-5615385-2018",
+                                  "Размеры 20 × 40 мм", "СП 30.13330.2020"])
 def test_ocr_number_table_is_readable(text):
     assert preflight._readable_ocr([{"text": text, "y": 120, "height": 12}], 760, {})
     assert not preflight._readable_ocr([{"text": text, "y": 730, "height": 12}], 760, {})

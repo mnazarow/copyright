@@ -62,13 +62,13 @@ def _readable_ocr(lines, height, original):
     text = _body_text(body, height)
     if _MEASUREMENT.fullmatch(text):
         return True
-    chars = sum(c.isalnum() for c in text)
-    words = sum(len(word) for word in _WORD.findall(text))
-    if words >= 5 and words >= chars * .3:
-        return True
-    # Скан таблицы или длинного артикула может почти не содержать слов.
+    # На фотографиях Tesseract возвращает обрывки из 1–2 букв, штрихи и цепочки
+    # одинаковых знаков. Учитываем их в объеме страницы, но не как связный текст.
+    symbols = sum(not c.isspace() for c in text)
+    words = sum(len(w) for w in _WORD.findall(text) if len(set(yo(w).lower())) > 1)
+    # В таблице слова и многозначные числа вместе могут составлять основной текст.
     digits = sum(len(group) for group in re.findall(r"\d{2,}", text))
-    return digits >= 6 and digits >= chars * .3
+    return (words >= 5 or digits >= 6) and words + digits >= symbols * .45
 
 
 def _preflight(doc, st, dump):
