@@ -1,18 +1,18 @@
-# -*- coding: utf-8 -*-
 """Версия 1.4: восстановление из копии, разделение по отделам, напоминания, стандарт оформления,
 справочник продукции, двухфакторный вход, отчет для руководства."""
 import datetime as dt
 import io
 import os
 import time
+from typing import ClassVar
 
 import pytest
+from conftest import make_pdf
 from fastapi.testclient import TestClient
 
 from app import backup, core, notify, totp, users
 from app.main import app
 from app.pipeline import products, style
-from conftest import make_pdf
 
 O = {"Origin": "http://testserver"}
 
@@ -222,10 +222,10 @@ def test_backup_restore(admin, tmp_path):
     assert admin.get("/", follow_redirects=False).status_code == 200            # сеанс администратора жив
     # поврежденный архив
     bad = tmp_path / "bk" / "korrektor-upload-20260101-000000.tgz"
-    bad.write_bytes(open(os.path.join(str(tmp_path / "bk"), name), "rb").read()[:5000])
+    bad.write_bytes((tmp_path / "bk" / name).read_bytes()[:5000])
     assert not backup.verify(str(bad))["ok"]
     # загрузка архива
-    data = open(os.path.join(str(tmp_path / "bk"), name), "rb").read()
+    data = (tmp_path / "bk" / name).read_bytes()
     r = admin.post("/settings/backups-upload", files={"file": ("x.tgz", io.BytesIO(data))}, headers=O, follow_redirects=False)
     assert "bsaved=korrektor-upload-" in r.headers["location"]
     set_st(backup_dir="")
@@ -281,7 +281,7 @@ def test_safe_next():
 def test_ldap_cannot_open_oidc_account(monkeypatch):
     users.save("sso_user", "Единый вход", "admin", None, source="oidc")
     monkeypatch.setattr(users, "ldap_bind", lambda login, pw, st: (True, {}))
-    u, why = users.authenticate("sso_user", "любой", dict(core.load_settings(), ldap_enabled=True))
+    u, _why = users.authenticate("sso_user", "любой", dict(core.load_settings(), ldap_enabled=True))
     assert u is None
 
 
@@ -293,14 +293,11 @@ def test_profile_keeps_company_settings():
 
 
 def test_toc_regex_fast():
-    import re as _re
-    src = open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "app/pipeline/scripts/extract.py")).read()
-    ns = {"re": _re}
-    exec(src[src.index("class _Toc"):src.index("for p in pages:\n    toc = []")], ns)
+    from app.pipeline.scripts.toc import toc_match
     t = time.time()
-    assert ns["toc_match"]("Подпись" + " " * 5000 + "Дата") is None
+    assert toc_match("Подпись" + " " * 5000 + "Дата") is None
     assert time.time() - t < 0.5
-    m = ns["toc_match"]("Введение ........ 3")
+    m = toc_match("Введение ........ 3")
     assert m.group(1) == "Введение" and m.group(2) == "3"
 
 
@@ -373,7 +370,7 @@ import threading
 
 
 class _Srv(http.server.BaseHTTPRequestHandler):
-    calls = []
+    calls: ClassVar[list] = []
     body = b""
 
     def log_message(self, *a):

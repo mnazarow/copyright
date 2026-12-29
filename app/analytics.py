@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Аналитика отчетов и тренды.
 
 Для каждого готового задания один раз считается сводка (stats.json рядом с state.json, пересчитывается при
@@ -36,6 +35,9 @@ RULES = {
     "decimal": ("Десятичный разделитель", "typo", "decimal_separator"),
     "std": ("Обозначения стандартов", "data", "check_standards"),
     "pct": ("Пробел перед %", "typo", "percent_space"),
+    "list_end": ("Точки в пунктах списка", "typo", "list_punctuation"),
+    "line_break": ("Неверные переносы слов", "typo", "line_breaks"),
+    "designation_break": ("Разрывы обозначений", "typo", "line_breaks"),
     "hanging": ("Висячие предлоги и союзы", "typo", "hanging_check"),
     "mixed": ("Смешение алфавитов в слове", "codes", "check_codes"),
     "latin": ("Латинская буква в русском тексте", "codes", "check_codes"),
@@ -191,7 +193,7 @@ def _cache_drop(jid):
     old = _stats_mem.pop(jid, None)
     if old:
         _stats_mem_size[0] -= len(old[1].get("findings") or ())
-_JOB_KEYS = ("name", "batch", "created", "started", "finished", "author", "department", "owner", "doc_type")
+_JOB_KEYS = ("generation", "restore_base", "revision", "wf_state", "name", "batch", "created", "started", "finished", "author", "department", "owner", "doc_type")
 
 
 def _mtime(p):
@@ -230,7 +232,8 @@ def _job_stats_disk(job, d, mt):
     st = None
     if os.path.exists(cp):
         try:
-            st = json.load(open(cp, encoding="utf-8"))
+            with open(cp, encoding="utf-8") as fh:
+                st = json.load(fh)
             if st.get("_v") != STATS_VERSION or st.get("_mtime") != mt:
                 st = None
         except Exception:  # noqa
@@ -259,11 +262,13 @@ def _job_stats_disk(job, d, mt):
     st["stages"] = []
     if os.path.exists(tp):
         try:
-            st["stages"] = json.load(open(tp, encoding="utf-8"))
+            with open(tp, encoding="utf-8") as fh:
+                st["stages"] = json.load(fh)
         except Exception:  # noqa
             pass
     st.update(author=job.get("author") or "", department=job.get("department") or "", owner=job.get("owner") or "",
               doc_type=job.get("doc_type") or "")
+    st.update(generation=core.edit_generation(job), revision=job.get("revision", 0), wf_state=job.get("wf_state"))
     st.update(id=job["id"], name=job["name"], batch=job.get("batch") or "", created=created, duration=dur,
               family=family_of(job["name"]))
     return st
@@ -299,11 +304,9 @@ def _limited(fn):
     return wrap
 
 
-def failed_jobs(date_from=None, date_to=None, owner=None):
-    n = 0
-    for j in core.list_jobs(100000, owner=owner):
-        if j["status"] == "failed" and _in_range(j.get("created", ""), date_from, date_to):
-            n += 1
+def failed_jobs(date_from=None, date_to=None, owner=None, filters=None):
+    jobs = [dict(j, family=family_of(j["name"])) for j in core.list_jobs(100000, owner=owner) if j["status"] == "failed"]
+    n = len(filter_docs(jobs, filters)) if filters else sum(_in_range(j.get("created", ""), date_from, date_to) for j in jobs)
     return n
 
 
@@ -431,7 +434,7 @@ def analytics(q):
     docs = filter_docs(stats, f)
     fs = [(s, x) for s in docs for x in s["findings"] if finding_ok(x, f)]
     m = metrics(docs, f)
-    m["failed"] = failed_jobs(f["from"], f["to"], f.get("owner"))
+    m["failed"] = failed_jobs(owner=f.get("owner"), filters=f)
 
     by_type = collections.Counter(x["type"] for _, x in fs)
     by_source = collections.Counter(x["source"] for _, x in fs)
@@ -742,7 +745,8 @@ def explore(q, limit=200, offset=0):
             if text and text not in (x["bad"] + " " + x["good"]).lower():
                 continue
             if offset <= total < offset + limit:     # строки собираются только для запрошенной страницы
-                rows.append(dict(x, job=s["id"], name=s["name"], created=s["created"][:10],
+                rows.append(dict(x, generation=s.get("generation", 0), revision=s.get("revision", 0),
+                                 locked=s.get("wf_state") in ("approved", "signed"), job=s["id"], name=s["name"], created=s["created"][:10],
                                  rule_label=rule_info(x["rule"])["label"], source_label=SOURCES.get(x["source"], "")))
             total += 1
     return {"total": total, "rows": rows, "offset": offset, "limit": limit}

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Модульные тесты: безопасность, настройки, аналитика, экспорт."""
 import datetime as dt
 
@@ -107,6 +106,7 @@ def test_metrics():
 
 def test_xlsx_csv_export():
     import io
+
     import openpyxl
     sheets = [("Лист", ["А", "Б"], [["=1+1", 1.5], [None, "x"]])]
     wb = openpyxl.load_workbook(io.BytesIO(analytics.to_xlsx(sheets, "т")))

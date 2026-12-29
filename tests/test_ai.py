@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Работа с языковой моделью через поддельный сервер: поток (OpenAI, Anthropic, Ollama), тайм-ауты ожидания
 и простоя с разрывом соединения, повторы, деление частей, подстройка параметров, фатальные ошибки, остановка."""
 import json
@@ -42,6 +41,17 @@ class Fake:
 
         class H(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+
+            def handle_one_request(self):
+                # При остановке генерации клиент может сбросить keep-alive между запросами.
+                # Ошибки в уже начавшейся обработке запроса по-прежнему показываем.
+                self.raw_requestline = None
+                try:
+                    super().handle_one_request()
+                except ConnectionResetError:
+                    if self.raw_requestline is not None:
+                        raise
+                    self.close_connection = True
 
             def log_message(self, *a):
                 pass
@@ -162,6 +172,7 @@ class Fake:
 
     def stop(self):
         self.httpd.shutdown()
+        self.httpd.server_close()
 
 
 @pytest.fixture()
@@ -221,7 +232,7 @@ def test_ollama_context_once_and_sequential(fake):
 
 def test_ollama_model_limit_warning(fake):
     fake.show["model_info"] = {"qwen2.context_length": 8192}
-    out, rep, lines = go(settings(fake, "ollama"))
+    _out, _rep, lines = go(settings(fake, "ollama"))
     assert all(c["options"]["num_ctx"] == 8192 for c in fake.calls)
     assert any("предел модели 8 192" in ln for ln in lines)
 
@@ -268,7 +279,7 @@ def test_auth_error_is_fatal(fake):
 
 def test_quota_429_not_retried(fake):
     fake.script.append(("status", 429, {"error": {"message": "You exceeded your current quota", "type": "insufficient_quota"}}))
-    out, rep, lines = go(settings(fake), dump(2))
+    _out, rep, _lines = go(settings(fake), dump(2))
     assert len(fake.calls) == 1 and rep["failed"][0]["kind"] == "quota"
 
 
@@ -283,7 +294,7 @@ def test_truncated_answer_split(fake):
 def test_context_error_split(fake):
     fake.script.extend([("status", 400, {"error": {"message": "This model's maximum context length is 8192 tokens"}}),
                         ("ok", answer(1, 1)), ("ok", answer(1, 2))])
-    out, rep, lines = go(settings(fake), dump(2))
+    out, rep, _lines = go(settings(fake), dump(2))
     assert rep["splits"] == 1 and len(out) == 2
 
 
@@ -308,7 +319,7 @@ def test_not_json_then_ok(fake):
 
 def test_html_page_is_config_error(fake):
     fake.script.append(("html",))
-    out, rep, lines = go(settings(fake), dump(4))
+    out, rep, _lines = go(settings(fake), dump(4))
     assert out == [] and len(fake.calls) == 1 and rep["failed"][0]["kind"] == "config"
 
 
@@ -344,14 +355,14 @@ def test_cancel_during_request(fake):
 def test_total_deadline_skips_rest(fake, monkeypatch):
     fake.script.extend([("hang", 2.5)] * 3)
     st = settings(fake, ai_timeout=1, ai_retries=0, ai_total_timeout=0.02)   # 1,2 с на весь проход
-    out, rep, lines = go(st, dump(6))
+    _out, rep, _lines = go(st, dump(6))
     assert rep["skipped"] and any("Общий лимит прохода ИИ" in b["reason"] for b in rep["skipped"])
 
 
 def test_status_callback_and_heartbeat(fake):
     fake.script.extend([("hang", 2.5), ("ok", answer())])
     seen = []
-    out, rep, lines = go(settings(fake, ai_timeout=2), dump(2), status=seen.append)
+    _out, _rep, _lines = go(settings(fake, ai_timeout=2), dump(2), status=seen.append)
     assert any("ждем начала ответа" in x for x in seen)
 
 
@@ -383,7 +394,7 @@ def test_classify_errors():
 
 def test_ollama_preload_with_same_context(fake):
     fake.ps = []                                                         # модель не загружена
-    out, rep, lines = go(settings(fake, "ollama"))
+    out, _rep, lines = go(settings(fake, "ollama"))
     assert len(fake.loads) == 1 and len(out) == 2
     assert fake.loads[0]["options"]["num_ctx"] == fake.calls[0]["options"]["num_ctx"]
     assert any("модель загружена в память" in ln and "в видеопамяти 60%" in ln for ln in lines)
@@ -393,5 +404,5 @@ def test_ollama_preload_with_same_context(fake):
 def test_ollama_preload_memory_error_is_fatal(fake):
     fake.ps = []
     fake.load_error = "model requires more system memory (40.0 GiB) than is available (15.2 GiB)"
-    out, rep, lines = go(settings(fake, "ollama"))
+    out, rep, _lines = go(settings(fake, "ollama"))
     assert out == [] and fake.calls == [] and "памяти" in rep["failed"][0]["reason"]

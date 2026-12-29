@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Отчет для руководства в PDF: ключевые показатели за период с изменением к прошлому периоду, график плотности
 ошибок по неделям с целью, частые ошибки, отделы, документы с превышением цели и рекомендации.
 
@@ -120,7 +119,7 @@ def line_chart(d, x, y, w, h, labels, values, goal=None, title=""):
     raw = max(vals + ([goal] if goal else []) + [1]) * 1.1
     step_v = next(x for x in (0.5, 1, 2, 2.5, 5, 10, 20, 25, 50, 100, 200, 500, 1000, 10 ** 9) if raw / x <= 5)
     top = step_v * 4 if raw <= step_v * 4 else step_v * 5
-    ticks = int(round(top / step_v))
+    ticks = round(top / step_v)
     left, bottom = x + 30, y + h - 18
     cw, ch = w - 34, h - 22
     for i in range(ticks + 1):                           # сетка с «круглыми» делениями

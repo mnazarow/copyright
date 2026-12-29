@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Версия 1.3: правки в Word, «только свои документы», тип документа, единый вход OpenID Connect,
 обучение на решениях, визуальное сравнение страниц, резервные копии."""
 import base64
@@ -8,15 +7,16 @@ import os
 import tarfile
 import threading
 import time
+from typing import ClassVar
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from conftest import TEXT, make_pdf
 from fastapi.testclient import TestClient
 
 from app import backup, core
 from app.main import app
 from app.pipeline import office
-from conftest import TEXT, make_pdf
 
 O = {"Origin": "http://testserver"}
 
@@ -99,7 +99,7 @@ def test_own_only_and_doc_type(admin, sample_pdf):
 class _IdP(http.server.BaseHTTPRequestHandler):
     base = ""
     nonce = ""
-    groups = ["korrektor-correctors"]
+    groups: ClassVar[list] = ["korrektor-correctors"]
     login = "sso.user"
     sub = "uid-1"
 

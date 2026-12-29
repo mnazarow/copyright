@@ -1,5 +1,7 @@
 # Корректор: echo 'KORREKTOR_ADMIN_PASSWORD=Ваш-пароль-2026' > .env && docker compose up -d --build
 # → http://сервер:8080, логин admin.
+# При обновлении существующей установки укажите прежнее имя проекта через -p (см. docs/installation.md).
+name: korrektor
 services:
   korrektor:
     build:

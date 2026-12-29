@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Автоматическое резервное копирование по расписанию: архив папки данных (+ korrektor.env) в заданную папку,
 например на сетевой диск. Хранится заданное число последних копий."""
 import datetime as dt
@@ -9,11 +8,13 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
 import time
+import zlib
 
 from . import core
 
@@ -23,6 +24,7 @@ _running = threading.Lock()
 NAME_RE = re.compile(r"^korrektor-(?:auto|upload)-\d{8}-\d{6}(?:-\d{1,3})?\.tgz(?:\.enc)?$")
 ANY_NAME_RE = re.compile(r"^korrektor-[\w-]{1,60}\.tgz(?:\.enc)?$")   # копии из командной строки (korrektor backup) тоже
 RESTORE_ITEMS = ("jobs", "batches", "settings.json", "custom_prompt.md", "products.json", ".remind.json")
+LEGACY_PROMPT = "opt/korrektor/app/prompts/custom_prompt.md"
 
 
 def _unique(d, kind, ext=".tgz"):
@@ -69,12 +71,66 @@ class _Plain:
 
 
 def target_dir(st):
-    return (st.get("backup_dir") or "/var/backups/korrektor").rstrip("/")
+    return os.path.normpath(st.get("backup_dir") or "/var/backups/korrektor")
+
+
+def _check_destination(d):
+    data, dest = os.path.realpath(core.DATA), os.path.realpath(d)
+    if os.path.commonpath([data, dest]) == dest:
+        raise ValueError("Папка копий не должна совпадать с папкой данных или содержать ее")
+    if any(os.path.commonpath([os.path.join(data, item), dest]) == os.path.join(data, item)
+           for item in RESTORE_ITEMS):
+        raise ValueError("Папка копий не должна находиться внутри восстанавливаемых данных")
+    return data, dest
+
+
+def _manifest(con):
+    """Список, соответствующий конкретному снимку SQLite, включая базы до добавления хеша исходника."""
+    columns = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
+    if not {"id", "status", "filename"} <= columns:
+        raise ValueError("в базе нет таблицы заданий или отсутствуют обязательные поля")
+    optional = ("source_name", "source_sha256", "size", "error", "attempt_id", "generation", "revision",
+                "report_revision", "wf_state", "wf_digest")
+    fields = ["id", "status", "filename"] + [k for k in optional if k in columns]
+    return {str(row[0]): dict(zip(fields, row)) for row in con.execute("SELECT " + ",".join(fields) + " FROM jobs")}
+
+
+def _incomplete_upload(job):
+    # init_db переводит незавершенную загрузку в failed. Это относится и к уже восстановленным базам.
+    return job["status"] == "uploading" or (job["status"] == "failed" and job.get("error") == core.INTERRUPTED_UPLOAD)
+
+
+def _check_jobs(members, root, jobs):
+    """Сверяем пути по номерам, а не только общее количество папок."""
+    from .pipeline.office import OFFICE_EXT
+    prefix = root + "/jobs/"
+    files = set()
+    for m in members:
+        if not m.name.startswith(prefix):
+            continue
+        rel = m.name[len(prefix):]
+        jid = rel.split("/", 1)[0]
+        if jid not in jobs:
+            raise ValueError(f"в архиве папка задания {jid} без записи в базе")
+        if m.isfile() or m.islnk():
+            files.add(rel)
+    for jid, job in jobs.items():
+        status = job["status"]
+        if _incomplete_upload(job) or status == "deleting" or (status == "failed" and not job.get("source_name")):
+            continue  # возможен обрыв загрузки до записи первого байта
+        ext = os.path.splitext(job["filename"] or "")[1].lower()
+        src = job.get("source_name") or "source" + (ext if ext in OFFICE_EXT else ".pdf")
+        if src not in {"source" + ext for ext in (*OFFICE_EXT, ".pdf")} or f"{jid}/{src}" not in files:
+            raise ValueError(f"в архиве нет исходного документа задания {jid}")
+        if status == "done" and f"{jid}/state.json" not in files:
+            raise ValueError(f"в архиве нет state.json готового задания {jid}")
+    return files
 
 
 def status():
     try:
-        return json.load(open(STATUS, encoding="utf-8"))
+        with open(STATUS, encoding="utf-8") as fh:
+            return json.load(fh)
     except (OSError, ValueError):
         return {}
 
@@ -85,23 +141,123 @@ def _save_status(**kw):
     core.write_json_atomic(STATUS, s, indent=1)
 
 
-def run(st=None, reason="расписание", rotate=True):
+def _state_outputs(state, jid):
+    if not isinstance(state, dict) or not isinstance(state.get("findings"), list):
+        raise TypeError(f"поврежден state.json задания {jid}")
+    verify = state.get("verify", {})
+    files = verify.get("files", {}) if isinstance(verify, dict) else None
+    if not isinstance(files, dict) or any(not isinstance(name, str) or not name for name in files.values()):
+        raise ValueError(f"поврежден список файлов отчета задания {jid}")
+    return files
+
+
+def _safety_states(tar, dbcopy, arc, jobs):
+    """Страховочная копия перед восстановлением. Потерянные выгрузки можно собрать из решений заново."""
+    from . import reports
+
+    def add(name, data):
+        item = tarfile.TarInfo(name)
+        item.size, item.mode, item.mtime = len(data), 0o600, int(time.time())
+        tar.addfile(item, io.BytesIO(data))
+
+    files = {m.name for m in tar.getmembers() if m.isfile() or m.islnk()}
+    rebuild = []
+    for jid, job in jobs.items():
+        if job["status"] != "done":
+            continue
+        path = os.path.join(core.job_dir(jid), "state.json")
+        if not os.path.isfile(path) or os.path.islink(path):
+            raise ValueError(f"нет state.json готового задания {jid}")
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        state = json.loads(raw)
+        prefix = f"{arc}/jobs/{jid}/"
+        outputs = _state_outputs(state, jid)
+        missing = {key for key, name in outputs.items() if prefix + name not in files}
+        if missing:
+            # Сохраняем исходный state отдельно. В штатной части архива остаются все решения
+            # и ссылки на реально сохраненные выгрузки. Рабочие файлы и БД не меняются.
+            if (reports.locked(job) or not missing <= {"docx", "xlsx", "csv", "json", "pdf_annot", "docx_review"}
+                    or not state.get("report_base") or not isinstance(state.get("meta"), dict)
+                    or prefix + "dump.json" not in files):
+                raise ValueError(f"нельзя восстановить недостающие отчеты задания {jid} из страховочной копии")
+            add(f"{arc}/.safety-original/{jid}.json", raw)
+            state["verify"]["files"] = {key: name for key, name in outputs.items() if key not in missing}
+            state["verify"]["ok"] = False
+            raw = json.dumps(state, ensure_ascii=False, indent=1).encode("utf-8")
+            rebuild.append((jid,))
+        add(prefix + "state.json", raw)
+    if rebuild:
+        con = sqlite3.connect(dbcopy)
+        try:
+            with con:
+                con.executemany("UPDATE jobs SET report_revision=-1,verify_ok=0 WHERE id=?", rebuild)
+        finally:
+            con.close()
+        core.log.warning("Страховочная копия: после восстановления нужна пересборка отчетов для %d заданий", len(rebuild))
+
+
+def _snapshot(dbcopy, plain, arc, flt, encrypted, safety):
+    """Изменение решений во время упаковки не должно смешать файлы одного состояния с базой другого."""
+    for _ in range(3):
+        _db_copy(core.DB_FILE, dbcopy)
+        con = sqlite3.connect(dbcopy)
+        try:
+            jobs = _manifest(con)
+        finally:
+            con.close()
+        # Запись новой версии в SQLite предшествует записи state.json. Дожидаемся такого редактора
+        # до обхода файлов, не удерживая его блокировку при сжатии или записи на сетевой диск.
+        for jid, job in jobs.items():
+            if job.get("revision") != job.get("report_revision"):
+                with core.state_lock(jid):
+                    pass
+        with tarfile.open(plain, "w:gz", compresslevel=6) as tar:
+            _add_tree(tar, core.DATA, arc, lambda ti, jobs=jobs: flt(ti, jobs))
+            if safety:
+                _safety_states(tar, dbcopy, arc, jobs)
+            with core.db() as live:
+                current = _manifest(live)
+            # Новые загрузки после снимка уже исключены фильтром. Прогресс и время работы не сравниваем.
+            if any(current.get(jid) != job for jid, job in jobs.items()):
+                core.log.info("Задания изменились при копировании, повторяю снимок")
+                continue
+            _check_jobs(tar.getmembers(), arc, jobs)
+            tar.add(dbcopy, arcname=f"{arc}/korrektor.db")
+            if os.access(ENV_FILE, os.R_OK):
+                _add_env(tar, encrypted=encrypted)
+        return
+    raise RuntimeError("Задания меняются во время копирования. Прежние архивы сохранены, повторите попытку")
+
+
+def run(st=None, reason="расписание", rotate=True, *, safety=False):
     """Создает архив. → путь к архиву. Исключение — при ошибке (текст попадает в статус)."""
     st = st or core.load_settings()
     if not _running.acquire(blocking=False):
         raise RuntimeError("резервное копирование уже выполняется")
     try:
         d = target_dir(st)
+        data_real, dest_real = _check_destination(d)
         os.makedirs(d, exist_ok=True)
         pw = password(st)
         name, path = _unique(d, "auto", ".tgz.enc" if pw else ".tgz")
         tmp = path + ".part"
         pages = bool(st.get("backup_include_pages"))
-        data_real = os.path.realpath(core.DATA)
-        dest_real = os.path.realpath(d)
+        arc = os.path.basename(data_real) or "data"
+        prefix = arc + "/jobs/"
 
-        def flt(ti):
+        def flt(ti, jobs):
             p = ti.name
+            if p.startswith(prefix):
+                jid, _, filename = p[len(prefix):].partition("/")
+                job = jobs.get(jid)
+                if job is None:
+                    return None                         # новое задание появилось уже после снимка базы
+                if safety and job["status"] == "done" and filename == "state.json":
+                    return None                         # добавим в _safety_states после проверки наличия выгрузок
+                if (_incomplete_upload(job) and filename == job.get("source_name") and ti.isfile()
+                        and job.get("size") and ti.size != job["size"]):
+                    return None                         # не сохраняем обрывок документа как загруженный файл
             if not pages and re.search(r"/pages(/|$)", p):
                 return None
             if p.endswith((".tmp", ".part", "korrektor.db", "korrektor.db-journal", "korrektor.db-wal", "korrektor.db-shm",
@@ -112,46 +268,31 @@ def run(st=None, reason="расписание", rotate=True):
             if full == dest_real or full.startswith(dest_real + os.sep):
                 return None                             # папка копий внутри данных — не копировать саму себя
             return ti
-        dbcopy = tmp + ".db"
-        umask = core.private_umask().__enter__()
-        try:
-            src = sqlite3.connect(core.DB_FILE, timeout=30)
-            dst = sqlite3.connect(dbcopy)
-            with dst:
-                src.backup(dst)                         # согласованный снимок базы даже во время записи
-            src.close()
-            dst.close()
-            arc = os.path.basename(data_real) or "data"
-            with tarfile.open(tmp, "w:gz", compresslevel=6) as tar:
-                _add_tree(tar, core.DATA, arc, flt)
-                tar.add(dbcopy, arcname=f"{arc}/korrektor.db")
-                if os.access(ENV_FILE, os.R_OK):
-                    _add_env(tar, encrypted=bool(pw))
-        finally:
-            umask.__exit__(None, None, None)
-            if os.path.exists(dbcopy):
-                os.remove(dbcopy)
-        if pw:
-            from . import crypt
-            try:
-                with core.private_umask():
-                    crypt.encrypt_file(tmp, path + ".encpart", pw)   # AES-256-GCM, ключ из пароля (scrypt)
-                os.replace(path + ".encpart", path)
-            finally:
-                if os.path.exists(path + ".encpart"):
-                    os.remove(path + ".encpart")
-            os.remove(tmp)
-        else:
-            os.replace(tmp, path)
+        # При шифровании открытые данные (включая снимок SQLite) никогда не попадают на сетевой диск.
+        with core.private_umask(), tempfile.TemporaryDirectory(prefix=".restore-backup-", dir=core.DATA) as stage:
+            dbcopy = os.path.join(stage, "korrektor.db")
+            plain = os.path.join(stage, "plain.tgz") if pw else tmp
+            _snapshot(dbcopy, plain, arc, flt, bool(pw), safety)
+            if pw:
+                from . import crypt
+                crypt.encrypt_file(plain, tmp, pw)
+        # Проверяем именно записанный архив, включая расшифровку, исходники и все файлы отчетов.
+        # До успешной проверки новый файл не виден в списке и ни одна старая копия не удаляется.
+        check = verify(tmp, st, record=False)
+        if not check["ok"]:
+            raise ValueError("новая копия не прошла проверку: " + "; ".join(check["errors"]))
+        if check["encrypted"] != bool(pw):
+            raise ValueError("формат новой копии не соответствует настройкам шифрования")
+        os.replace(tmp, path)
         size = os.path.getsize(path)
         digest = sha256(path)
         with open(path + ".sha256", "w") as fh:
             fh.write(f"{digest}  {name}\n")
         os.chmod(path + ".sha256", 0o640)
         keep = int(st.get("backup_keep") or 14)
-        files = sorted((f for f in os.listdir(d) if f.startswith("korrektor-auto-") and NAME_RE.match(f)),
+        files = sorted((f for f in os.listdir(d) if f != name and f.startswith("korrektor-auto-") and NAME_RE.match(f)),
                        key=lambda f: os.path.getmtime(os.path.join(d, f)))
-        for f in (files[:-keep] if keep > 0 and rotate else []):
+        for f in (files[:max(0, len(files) + 1 - keep)] if keep > 0 and rotate else []):
             for x in (f, f + ".sha256"):
                 try:
                     os.remove(os.path.join(d, x))
@@ -202,7 +343,7 @@ def _add_tree(tar, root, arc, flt):
                 meta = flt(tar.gettarinfo(full, arcname=farc))      # только сведения о файле (lstat), без открытия
                 if meta is None:
                     continue
-                if meta.issym():
+                if meta.islnk():                      # жесткие ссылки на исходники демо-заданий
                     tar.addfile(meta)
                     continue
                 if not meta.isfile():                # FIFO, сокет, устройство — не копируются (и не «зависают»)
@@ -229,7 +370,8 @@ def _add_env(tar, encrypted):
     """korrektor.env в копию: в зашифрованную — целиком; в незашифрованную — без ключа подписи сеансов и пароля
     администратора (при восстановлении с --with-env они берутся из текущего файла)."""
     import io
-    text = open(ENV_FILE, encoding="utf-8").read()
+    with open(ENV_FILE, encoding="utf-8") as fh:
+        text = fh.read()
     if not encrypted:
         text = "\n".join(f"# {ln.split('=', 1)[0]}=… (не хранится в незашифрованной копии)"
                           if ln.split("=", 1)[0].strip() in SECRET_ENV else ln for ln in text.splitlines()) + "\n"
@@ -275,6 +417,11 @@ def sha256(path):
     return h.hexdigest()
 
 
+def _matches(path, side):
+    with open(side, encoding="utf-8") as fh:
+        return sha256(path) == (fh.read().split() or [""])[0]
+
+
 def _root(names):
     """Папка данных внутри архива: «korrektor/…» (автокопия) или «var/lib/korrektor/…» (korrektor backup)."""
     roots = sorted({n[:-len("/korrektor.db")] for n in names if n.endswith("/korrektor.db")}, key=len)
@@ -296,7 +443,7 @@ def _in_scope(m, root):
     return m.isfile() or m.isdir()
 
 
-def verify(path, st=None):
+def verify(path, st=None, *, record=True):
     """Проверка целостности копии без восстановления (зашифрованная — расшифровывается во временный файл).
     → словарь: ok, errors, сведения."""
     from . import crypt
@@ -305,8 +452,7 @@ def verify(path, st=None):
     side = path + ".sha256"
     try:
         if os.path.exists(side):
-            want = (open(side).read().split() or [""])[0]
-            res["sha256"] = "совпадает" if sha256(path) == want else "НЕ совпадает"
+            res["sha256"] = "совпадает" if _matches(path, side) else "НЕ совпадает"
             if res["sha256"] != "совпадает":
                 res["errors"].append("контрольная сумма не совпадает — файл поврежден или изменен")
         if not res["errors"]:
@@ -317,6 +463,8 @@ def verify(path, st=None):
     except OSError as e:
         res["errors"].append(f"файл копии не читается: {e}")
     res["ok"] = not res["errors"]
+    if not record:
+        return res
     try:
         checks = status().get("checks", {})
         checks[res["file"]] = {"ok": res["ok"], "time": res["checked"], "errors": res["errors"][:3]}
@@ -326,19 +474,116 @@ def verify(path, st=None):
     return res
 
 
+def _dump_pages(tar, member, jid):
+    """При пересборке verify.py сверяет цитаты и кандидатов с извлеченным текстом."""
+    try:
+        with tar.extractfile(member) as fh:
+            dump = json.load(fh)
+        pages = dump["lines"]
+        if not isinstance(pages, list) or len(pages) != dump["pages_count"]:
+            raise ValueError
+        for n, page in enumerate(pages, 1):
+            if page["pdf_page"] != n or not isinstance(page["lines"], list):
+                raise ValueError
+            if any(not isinstance(row["text"], str) for row in page["lines"]):
+                raise ValueError
+        return len(pages)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"поврежден dump.json задания {jid}") from exc
+
+
+def _verify_contents(tar, members, root, jobs):
+    files = _check_jobs(members, root, jobs)
+    prefix = root + "/jobs/"
+    dumps, required, approved = {}, {}, {}
+    empty = {m.name[len(prefix):] for m in members if m.name.startswith(prefix) and m.isfile() and not m.size}
+    for m in members:
+        if m.name == root + "/settings.json":
+            try:
+                with tar.extractfile(m) as fh:
+                    st = json.load(fh)
+                if not isinstance(st, dict):
+                    raise TypeError
+                version = int(st.get("_version") or 0)
+                if not 0 <= version <= core.SETTINGS_VERSION:
+                    raise ValueError
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise ValueError("файл настроек поврежден или имеет неподдерживаемую версию") from exc
+        if not m.name.startswith(prefix) or not (m.isfile() or m.islnk()):
+            continue
+        jid, _, name = m.name[len(prefix):].partition("/")
+        job = jobs[jid]
+        if name == job.get("source_name") and job.get("source_sha256"):
+            h = hashlib.sha256()
+            with tar.extractfile(m) as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            if h.hexdigest() != job["source_sha256"]:
+                raise ValueError(f"поврежден исходник задания {jid}")
+        if name == "dump.json" and job["status"] == "done":
+            dumps[jid] = _dump_pages(tar, m, jid)
+        if name == "state.json" and job["status"] == "done":
+            with tar.extractfile(m) as fh:
+                state = json.load(fh)
+            outputs = _state_outputs(state, jid)
+            if any(f"{jid}/{fn}" not in files for fn in outputs.values()):
+                raise ValueError(f"в архиве отсутствуют файлы отчета задания {jid}")
+            if any(f"{jid}/{fn}" in empty for fn in outputs.values()):
+                raise ValueError(f"в архиве пустой файл отчета задания {jid}")
+            if state.get("report_base"):
+                required[jid] = state.get("pages")
+            if job.get("wf_state") in ("approved", "signed"):
+                from . import reports
+                # Согласования до появления контрольных сумм не имеют исходного отпечатка.
+                if job.get("wf_digest"):
+                    if reports.dirty(job):
+                        raise ValueError(f"не совпадают версии согласованного отчета задания {jid}")
+                    approved[jid] = reports.approval_parts(job, state)
+                elif job.get("source_sha256") and "wf_digest" in job:
+                    raise ValueError(f"отсутствует контрольная сумма согласованного отчета задания {jid}")
+
+    for jid, pages in required.items():
+        if jid not in dumps or (pages is not None and dumps[jid] != pages):
+            raise ValueError(f"отсутствует или неполон dump.json задания {jid}")
+    if approved:
+        # Читаем содержимое именно упакованных выгрузок, по порядку в gzip.
+        # Храним только контрольные суммы, без всех состояний и документов в памяти.
+        hashes = {f"{prefix}{jid}/{name}": None for jid, (_, names) in approved.items() for name in names}
+        for m in members:
+            if m.name in hashes:
+                h = hashlib.sha256()
+                with tar.extractfile(m) as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(chunk)
+                hashes[m.name] = h.digest()
+        for jid, (digest, names) in approved.items():
+            for name in names:
+                digest.update(hashes[f"{prefix}{jid}/{name}"])
+            if digest.hexdigest() != jobs[jid]["wf_digest"]:
+                raise ValueError(f"изменен согласованный отчет задания {jid}")
+
+
 def _verify_tar(path, res):
     try:
         with tarfile.open(path, "r:gz") as tar:
-            members = tar.getmembers()             # читает весь архив: проверяет сжатие и CRC
+            members = tar.getmembers()
+            # Конец tar встречается до контрольной суммы gzip. Прочитать остаток до EOF обязательно.
+            while tar.fileobj.read(1 << 20):
+                pass
             names = [m.name for m in members]
             root = _root(names)
             if not root:
                 res["errors"].append("в архиве нет базы korrektor.db — это не резервная копия Корректора")
                 return
             res["root"] = root
-            bad = [m.name for m in members if _unsafe(m)]
+            bad = [m.name for m in members if _unsafe(m) or
+                   (m.name.startswith(root + "/") and not _in_scope(m, root)) or
+                   (m.name == LEGACY_PROMPT and not m.isfile())]
             if bad:
                 res["errors"].append(f"в архиве есть недопустимые пути: {', '.join(bad[:3])}")
+                return
+            if len(set(names)) != len(names):
+                raise ValueError("в архиве есть повторяющиеся имена")
             res["jobs"] = len({n.split("/")[len(root.split("/")) + 1] for n in names
                                if n.startswith(root + "/jobs/") and n.count("/") > root.count("/") + 2})
             res["pages_included"] = any("/pages/" in n for n in names)
@@ -356,19 +601,14 @@ def _verify_tar(path, res):
                     tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                     res["db_jobs"] = con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] if "jobs" in tables else 0
                     res["db_users"] = con.execute("SELECT COUNT(*) FROM users").fetchone()[0] if "users" in tables else 0
+                    jobs = _manifest(con)
                 finally:
                     con.close()
                 res["db"] = chk
                 if chk != "ok":
                     res["errors"].append(f"база повреждена: {chk[:200]}")
-                if "jobs" not in tables:
-                    res["errors"].append("в базе нет таблицы заданий")
-            if root + "/settings.json" in names:
-                try:
-                    json.load(tar.extractfile(root + "/settings.json"))
-                except ValueError:
-                    res["errors"].append("файл настроек поврежден")
-    except (tarfile.TarError, OSError, EOFError, sqlite3.Error) as e:
+            _verify_contents(tar, members, root, jobs)
+    except (tarfile.TarError, OSError, EOFError, zlib.error, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError) as e:
         res["errors"].append(f"архив не читается: {e}")
 
 
@@ -377,7 +617,8 @@ def _wait_idle(timeout):
     while time.time() < end:
         with core.db() as c:
             fresh = (dt.datetime.now() - dt.timedelta(minutes=10)).isoformat(timespec="seconds")
-            running = c.execute("SELECT COUNT(*) FROM jobs WHERE status='running' OR (status='uploading' AND created>?)",
+            running = c.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('running','restarting','deleting') "
+                                "OR (status='uploading' AND created>?)",
                                 (fresh,)).fetchone()[0]
         if not running and not core.BUSY:
             return True
@@ -405,11 +646,12 @@ def restore(path, live=True, wait=120, safety_copy=True):
     При любой ошибке на середине все возвращается как было. Ключ подписи сеансов (.secret),
     второй фактор встроенного администратора и состояние копий не трогаются. → словарь с итогом."""
     from . import crypt
+    core._claim_service()
     if not _restoring.acquire(blocking=False):
         raise RuntimeError("восстановление уже выполняется")
     try:
         side = path + ".sha256"
-        if os.path.exists(side) and sha256(path) != (open(side).read().split() or [""])[0]:
+        if os.path.exists(side) and not _matches(path, side):
             raise ValueError("копия не прошла проверку: контрольная сумма не совпадает — файл поврежден или изменен")
         try:
             with _Plain(path) as plain:             # зашифрованная копия расшифровывается один раз
@@ -422,25 +664,83 @@ def restore(path, live=True, wait=120, safety_copy=True):
         _restoring.release()
 
 
+def _migrate_stage(src, legacy_prompt):
+    """Отдельный процесс проверяет реальные миграции на распакованных данных, не меняя пути рабочего сервиса."""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c",
+         "import sys; from app import core; core.init_db(legacy_prompt=sys.argv[1]); core.load_settings()",
+         legacy_prompt],
+        cwd=core.ROOT, env=dict(os.environ, KORREKTOR_DATA=os.path.abspath(src)),
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180, check=False)
+    if result.returncode:
+        core.log.error("Ошибка пробной миграции: %s", result.stderr[-1500:])
+        raise ValueError("не удалось подготовить базу и настройки из копии")
+
+
+def _restore_counters(con):
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    seq = con.execute("SELECT seq FROM sqlite_sequence WHERE name='jobs'").fetchone() if "sqlite_sequence" in tables else None
+    epoch = con.execute("SELECT value FROM app_meta WHERE key='restore_epoch'").fetchone() if "app_meta" in tables else None
+    return (seq or (0,))[0], (epoch or (0,))[0]
+
+
+def _prepare_restored_data(src, local):
+    """Старые вкладки не должны адресовать другой документ или прежнюю версию того же задания."""
+    seq, epoch = 0, 0
+    if os.path.exists(core.DB_FILE):
+        with core.db() as con:
+            seq, epoch = _restore_counters(con)
+    con = sqlite3.connect(os.path.join(src, "korrektor.db"))
+    try:
+        with con:
+            src_seq, src_epoch = _restore_counters(con)
+            # AUTOINCREMENT не выдаст повторно номер задания, даже если его нет в архиве.
+            if seq > src_seq:
+                con.execute("DELETE FROM sqlite_sequence WHERE name='jobs'")
+                con.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('jobs',?)", (seq,))
+            # Старшие биты публичной версии отличают восстановления, младшие — перезапуски.
+            # Храним счетчик, даже когда из рабочей базы удалены все задания.
+            epoch = max(epoch, src_epoch) + 1
+            if epoch >= 1 << 21:
+                raise ValueError("Исчерпан диапазон версий для восстановления")
+            con.execute("INSERT OR REPLACE INTO app_meta VALUES('restore_epoch',?)", (epoch,))
+            con.execute("UPDATE jobs SET restore_base=?", (epoch << 32,))
+    finally:
+        con.close()
+
+    # Архив может быть с другого компьютера. Страховочная копия должна оставаться
+    # доступной по локальному пути и с действующим на этом сервере паролем.
+    path = os.path.join(src, "settings.json")
+    settings = {}
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            settings = json.load(fh)
+    settings["backup_dir"] = target_dir(local)
+    if local.get("backup_password"):
+        settings["backup_password"] = local["backup_password"]
+    with core.private_umask():
+        core.write_json_atomic(path, settings, indent=1)
+
+
 def _restore(path, live, wait, safety_copy):
     chk = verify(path)
     if not chk["ok"]:
         raise ValueError("копия не прошла проверку: " + "; ".join(chk["errors"]))
     root = chk["root"]
     safety = None
-    if live:
-        with core._lock:
-            core.PAUSED.set()                       # очередь стоит, изменяющие запросы отклоняются (main.guard)
     try:
-        if live and not _wait_idle(wait):
-            raise RuntimeError("идет проверка или загрузка документа — дождитесь окончания и повторите")
+        if live:
+            core.pause_service(wait)
+            if not _wait_idle(wait):
+                raise RuntimeError("идет проверка или загрузка документа — дождитесь окончания и повторите")
+        local = core.load_settings()
         if safety_copy:
-            safety = run(reason="перед восстановлением", rotate=False)   # не удалить восстанавливаемую копию
+            safety = run(local, reason="перед восстановлением", rotate=False, safety=True)
         if live:
             core.RESTORING.set()                    # замена файлов и базы: все запросы получают «подождите» (main.guard)
         stage = tempfile.mkdtemp(prefix=".restore-", dir=core.DATA)
         old = os.path.join(stage, "_old")
-        moved, db_replaced = [], False
+        moved, db_replaced, preserve = [], False, False
         os.makedirs(old)
         try:
             with tarfile.open(path, "r:gz") as tar:
@@ -450,7 +750,15 @@ def _restore(path, live, wait, safety_copy):
                     m.uid = m.gid = os.getuid() if hasattr(os, "getuid") else 0
                 kw = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
                 tar.extractall(os.path.join(stage, "new"), members=members, **kw)
-            src = os.path.join(stage, "new", root)
+                src = os.path.join(stage, "new", root)
+                # В CLI-архивах 1.0–1.1 пользовательский промпт хранился вне каталога данных.
+                # Читаем только этот обычный файл, приоритет у новой версии внутри каталога данных.
+                prompt = os.path.join(stage, "legacy-prompt.md")
+                if root == "var/lib/korrektor" and LEGACY_PROMPT in tar.getnames():
+                    with tar.extractfile(LEGACY_PROMPT) as source, open(prompt, "xb") as dest:
+                        shutil.copyfileobj(source, dest)
+            _migrate_stage(src, prompt)
+            _prepare_restored_data(src, local)
             if os.path.exists(core.DB_FILE):
                 _db_copy(core.DB_FILE, os.path.join(old, "korrektor.db"))   # для отката
             for item in RESTORE_ITEMS:              # сначала файлы…
@@ -465,6 +773,13 @@ def _restore(path, live, wait, safety_copy):
             db_replaced = True
             os.makedirs(core.JOBS, exist_ok=True)
             os.makedirs(core.BATCHES, exist_ok=True)
+            core._settings_written()
+            core.init_db()
+            core.load_settings()
+            with core.db() as c:
+                sample = c.execute("SELECT id FROM jobs WHERE status='done' ORDER BY id LIMIT 1").fetchone()
+            if sample and not core.load_state(sample["id"]):
+                raise ValueError("не удалось открыть контрольное задание из копии")
         except BaseException:
             core.log.exception("восстановление прервано — возвращаю прежние данные")
             for item, had in reversed(moved):       # откат: прежние файлы на место
@@ -477,23 +792,26 @@ def _restore(path, live, wait, safety_copy):
                     if had:
                         os.replace(os.path.join(old, item), cur)
                 except OSError:
+                    preserve = True
                     core.log.exception("откат %s", item)
             if db_replaced and os.path.exists(os.path.join(old, "korrektor.db")):
-                _db_copy(os.path.join(old, "korrektor.db"), core.DB_FILE)
+                try:
+                    _db_copy(os.path.join(old, "korrektor.db"), core.DB_FILE)
+                except BaseException:
+                    preserve = True
+                    raise
             raise
         finally:
-            shutil.rmtree(stage, ignore_errors=True)
-        core.init_db()                              # миграции, если копия от старой версии
-        core.load_settings()                        # миграция настроек старой версии
+            core._settings_written()
+            if preserve:
+                core.log.error("Откат не завершен. Предыдущие данные сохранены в %s", old)
+            else:
+                shutil.rmtree(stage, ignore_errors=True)
         try:
             from . import analytics
             analytics.decisions_changed()
         except Exception:  # noqa
             pass
-        with core.db() as c:
-            c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'")
-            c.execute("UPDATE jobs SET status='failed', error='загрузка прервана восстановлением из копии' "
-                      "WHERE status='uploading'")
         core.log.warning("Данные восстановлены из %s", path)
         return {"file": os.path.basename(path), "jobs": chk.get("db_jobs"), "users": chk.get("db_users"),
                 "safety": os.path.basename(safety) if safety else "", "pages": chk.get("pages_included")}
@@ -507,10 +825,11 @@ def _restore(path, live, wait, safety_copy):
 def save_upload(src):
     """Загруженный администратором архив кладется в папку копий под именем korrektor-upload-…tgz."""
     d = target_dir(core.load_settings())
+    _check_destination(d)
     os.makedirs(d, exist_ok=True)
     head = src.read(len(b"KORREKTOR-ENC1\n"))
     src.seek(0)
-    name, path = _unique(d, "upload", ".tgz.enc" if head == b"KORREKTOR-ENC1\n" else ".tgz")
+    _, path = _unique(d, "upload", ".tgz.enc" if head == b"KORREKTOR-ENC1\n" else ".tgz")
     try:
         total = 0
         with open(os.open(path + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as fh:

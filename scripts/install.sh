@@ -98,7 +98,6 @@ pkg_install() {
   esac
 }
 pkg_try() { for p in "$@"; do pkg_install "$p" && return 0; done; return 1; }
-# копирование дерева: старые файлы программы удаляются, venv и свой промпт сохраняются
 # сборка — коммит и его дата («a382dd4 2026-10-11»): у одной версии бывает несколько сборок.
 # В дистрибутиве — файл app/BUILD; у папки с исходниками из git — берется из git.
 build_of() {  # build_of ПАПКА
@@ -112,19 +111,6 @@ build_of() {  # build_of ПАПКА
 ver_full() {  # ver_full ВЕРСИЯ СБОРКА → «1.7.0 (сборка a382dd4 2026-10-11)»
   echo "$1${2:+ (сборка $2)}"
 }
-copy_tree() {  # copy_tree ИСТОЧНИК НАЗНАЧЕНИЕ
-  local src="$1" dst="$2"
-  mkdir -p "$dst"
-  find "$dst" -mindepth 1 -maxdepth 1 ! -name venv ! -name data ! -name app -exec rm -rf {} + 2>/dev/null || true
-  if [ -d "$dst/app" ]; then
-    find "$dst/app" -mindepth 1 -maxdepth 1 ! -name prompts -exec rm -rf {} + 2>/dev/null || true
-    find "$dst/app/prompts" -mindepth 1 ! -name custom_prompt.md -exec rm -rf {} + 2>/dev/null || true
-  fi
-  tar -C "$src" --exclude=./venv --exclude=./data --exclude=./dist --exclude='__pycache__' --exclude=./.git \
-      --exclude='.DS_Store' --exclude=./app/prompts/custom_prompt.md -cf - . | tar -C "$dst" --no-same-owner -xf -
-}
-
-
 say "Обновление списков пакетов"
 case "$PM" in
   apt-get) apt-get update -q >>"$LOG" 2>&1 || warn "apt-get update завершился с ошибкой";;
@@ -168,13 +154,18 @@ if [ $WITH_OFFICE -eq 1 ]; then
   command -v soffice >/dev/null && ok "LibreOffice установлен: документы Word принимаются"
 fi
 if [ $WITH_OCR -eq 1 ]; then
-  say "Tesseract OCR"
+  say "Tesseract OCR, русский и английский языки"
   case "$PM" in
-    apt-get) pkg_install tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng || warn "Tesseract не установлен";;
-    dnf|yum) pkg_try tesseract tesseract-langpack-rus || warn "Tesseract не установлен";;
-    zypper)  pkg_try tesseract-ocr tesseract-ocr-traineddata-russian || warn "Tesseract не установлен";;
-    pacman)  pkg_try tesseract tesseract-data-rus || warn "Tesseract не установлен";;
-  esac
+    apt-get) pkg_install tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng;;
+    dnf|yum) pkg_install tesseract tesseract-langpack-rus tesseract-langpack-eng;;
+    zypper)  pkg_install tesseract-ocr && pkg_try tesseract-ocr-traineddata-russian tesseract-ocr-traineddata-rus \
+               && pkg_try tesseract-ocr-traineddata-english tesseract-ocr-traineddata-eng;;
+    pacman)  pkg_install tesseract tesseract-data-rus tesseract-data-eng;;
+  esac || die "Не удалось установить Tesseract и оба языка OCR (rus, eng)"
+  LANGS=$(tesseract --list-langs 2>>"$LOG") || die "Не удалось проверить языки Tesseract"
+  for lang in rus eng; do
+    grep -qx "$lang" <<<"$LANGS" || die "Tesseract не видит язык $lang. Проверьте языковые пакеты и TESSDATA_PREFIX."
+  done
 fi
 
 # ---------------------------------------------------------------- 2. исходники
@@ -203,6 +194,7 @@ VERSION=$(cat "$SRC_DIR/VERSION" 2>/dev/null || echo dev)
 BUILD_ID=$(build_of "$SRC_DIR")
 VERSION_FULL=$(ver_full "$VERSION" "$BUILD_ID")
 ok "Исходники: $SRC_DIR (версия $VERSION_FULL)"
+. "$SRC_DIR/scripts/release.sh"
 
 # ---------------------------------------------------------------- 3. пользователь и папки
 if ! id $APP >/dev/null 2>&1; then
@@ -210,20 +202,33 @@ if ! id $APP >/dev/null 2>&1; then
     || useradd -r -d $DATA -s /sbin/nologin $APP
   ok "Создан системный пользователь $APP"
 fi
-mkdir -p $PREFIX $DATA $CONF /var/backups/$APP
+mkdir -p $PREFIX $DATA /var/backups/$APP
+if [ ! -d "$CONF" ]; then install -d -m 750 -o root -g "$APP" "$CONF"; fi
 chown root:$APP /var/backups/$APP && chmod 2770 /var/backups/$APP   # служба пишет сюда копии по расписанию
 say "Копирование программы в $PREFIX"
-copy_tree "$SRC_DIR" $PREFIX
-if [ -n "$BUILD_ID" ]; then echo "$BUILD_ID" > $PREFIX/app/BUILD; fi  # сборка — для вывода версии
-chown -R root:root $PREFIX
+STAGE=$(mktemp -d "$PREFIX/.install.XXXXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+stage_release "$SRC_DIR" "$STAGE/new"
+prepare_code "$STAGE/new" "$BUILD_ID"
+# Меняем только поставляемые компоненты. Локальные файлы, данные и venv не копируются из исходников.
+for item in "$STAGE/new"/* "$STAGE/new/.dockerignore"; do
+  [ -e "$item" ] || continue
+  dest="$PREFIX/${item##*/}"
+  rm -rf "$dest"
+  mv "$item" "$dest"
+done
+chmod 755 "$PREFIX"
 chown -R $APP:$APP $DATA
-mkdir -p $PREFIX/app/prompts && chown -R $APP:$APP $PREFIX/app/prompts
 
 # ---------------------------------------------------------------- 4. Python-окружение
 say "Виртуальное окружение Python и зависимости (1–3 минуты)"
-[ -x $PREFIX/venv/bin/python ] || $PY -m venv $PREFIX/venv >>"$LOG" 2>&1 || die "Не удалось создать venv (пакет python3-venv)"
-$PREFIX/venv/bin/pip install -q --upgrade pip >>"$LOG" 2>&1 || true
-$PREFIX/venv/bin/pip install -q -r $PREFIX/requirements.txt >>"$LOG" 2>&1 || die "Не удалось установить зависимости Python (см. журнал; нужен доступ к PyPI или зеркалу)"
+(
+  umask 022
+  [ -x $PREFIX/venv/bin/python ] || $PY -m venv $PREFIX/venv >>"$LOG" 2>&1 || die "Не удалось создать venv (пакет python3-venv)"
+  $PREFIX/venv/bin/pip install -q --upgrade pip >>"$LOG" 2>&1 || true
+  $PREFIX/venv/bin/pip install -q -r $PREFIX/requirements.txt >>"$LOG" 2>&1 || die "Не удалось установить зависимости Python (см. журнал; нужен доступ к PyPI или зеркалу)"
+)
+check_runtime >>"$LOG" 2>&1 || die "Пользователь службы не смог загрузить программу"
 ok "Зависимости установлены"
 
 # ---------------------------------------------------------------- 5. конфигурация
@@ -348,27 +353,8 @@ case "${1:-help}" in
   verify)  need_root "$@"; [ -f "$2" ] || { echo "Укажите файл: sudo korrektor verify /var/backups/korrektor/....tgz"; exit 1; }
            chgrp $APP "$2" 2>/dev/null; chmod g+r "$2" 2>/dev/null; py -m app.backup verify "$(readlink -f "$2")";;
   restore) need_root "$@"; [ -f "$2" ] || { echo "Укажите файл: sudo korrektor restore /var/backups/korrektor/....tgz [--with-env]"; exit 1; }
-           chgrp $APP "$2" 2>/dev/null; chmod g+r "$2" 2>/dev/null   # служба читает копию от своего имени
-           py -m app.backup verify "$(readlink -f "$2")" >/dev/null \
-             || { echo "Копия не прошла проверку: sudo korrektor verify $2"; exit 1; }
-           systemctl stop $APP
-           py -m app.backup restore "$(readlink -f "$2")"; RC=$?
-           if [ "${3:-}" = "--with-env" ]; then
-             T=$(mktemp -d); A="$2"
-             if [ "$(head -c 14 "$2")" = "KORREKTOR-ENC1" ]; then      # зашифрованная копия — сначала расшифровать
-               chown $APP "$T"; py -m app.backup decrypt "$(readlink -f "$2")" "$T/plain.tgz" && A="$T/plain.tgz"
-             fi
-             tar xzf "$A" -C "$T" etc/korrektor.env etc/korrektor/korrektor.env 2>/dev/null
-             for E in "$T/etc/korrektor.env" "$T/etc/korrektor/korrektor.env"; do
-               [ -f "$E" ] || continue
-               for V in KORREKTOR_SECRET KORREKTOR_ADMIN_PASSWORD; do   # в незашифрованной копии их нет — берем текущие
-                 grep -q "^$V=" "$E" || grep "^$V=" $ENVF >>"$E"
-               done
-               install -m 640 -o root -g $APP "$E" $ENVF && echo "Файл настроек службы восстановлен"
-             done
-             rm -rf "$T"
-           fi
-           chown -R $APP:$APP $DATA; systemctl start $APP; [ $RC -eq 0 ] && echo "Восстановлено из $2";;
+           . "$PREFIX/scripts/release.sh" || exit 1
+           restore_archive "$(readlink -f "$2")" "${3:-}";;
   2fa-off) need_root "$@"; [ -n "${2:-}" ] || { echo "Укажите логин: sudo korrektor 2fa-off admin"; exit 1; }
            py -m app.totp off "$2";;
   update)  need_root "$@"; shift; bash $PREFIX/scripts/update.sh "$@";;
@@ -462,11 +448,7 @@ if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
   systemctl restart $APP
   [ $WITH_NGINX -eq 1 ] && { systemctl enable nginx >>"$LOG" 2>&1; systemctl restart nginx; }
   say "Проверка запуска"
-  case "$LISTEN" in ""|0.0.0.0|::) HC=127.0.0.1;; *:*) HC="[$LISTEN]";; *) HC="$LISTEN";; esac
-  for i in $(seq 1 30); do
-    curl -fs "http://$HC:$PORT/api/health" >/dev/null 2>&1 && break; sleep 1
-  done
-  curl -fs "http://$HC:$PORT/api/health" >/dev/null 2>&1 || die "Служба не отвечает. Журнал: journalctl -u $APP -n 50"
+  check_health "$VERSION_FULL" || die "Проверьте журнал: journalctl -u $APP -n 50"
   ok "Служба $APP запущена"
 else
   warn "systemd не найден (контейнер?). Запуск вручную:"

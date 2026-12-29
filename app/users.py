@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Пользователи, роли, вход через LDAP / Active Directory и журнал действий.
 
 Роли:
@@ -240,7 +239,7 @@ def can(user, action):
 
 class Scope:
     """Какие задания видит пользователь: свои + (если задан отдел) задания своего отдела."""
-    __slots__ = ("login", "dept")
+    __slots__ = ("dept", "login")
 
     def __init__(self, login, dept=None):
         self.login, self.dept = login or "", (dept or "").strip().lower() or None

@@ -47,8 +47,8 @@
     <td><div class="bar" title="{{ r.done_share }} %"><i style="width:{{ r.done_share }}%"></i></div></td>
     <td class="{{ 'bad-t' if r.overdue }}">{{ r.age|round(0)|int if r.age is not none else '—' }}</td>
     <td class="small">{{ r.correctors|join(', ') or '—' }}{% if r.reminded %}<br><span class="muted">напоминали {{ r.reminded }}</span>{% endif %}</td>
-    <td class="nowrap">{% if can('review') %}<button type="button" class="btn ghost small" onclick="testConn('/control/remind/{{ r.id }}', this)">Напомнить</button><span class="muted small"></span>
-      {% if bitrix %}<br><button type="button" class="btn ghost small" onclick="testConn('/job/{{ r.id }}/bitrix', this)">Задача в Б24</button><span class="muted small"></span>{% endif %}{% endif %}</td>
+    <td class="nowrap">{% if can('review') %}<button type="button" class="btn ghost small" onclick="testConn('/control/remind/{{ r.id }}?generation={{ r.generation }}', this)">Напомнить</button><span class="muted small"></span>
+      {% if bitrix %}<br><button type="button" class="btn ghost small" onclick="testConn('/job/{{ r.id }}/bitrix?generation={{ r.generation }}', this)">Задача в Б24</button><span class="muted small"></span>{% endif %}{% endif %}</td>
   </tr>{% endfor %}</table>
   {% else %}<p style="padding:20px">Все замечания разобраны — ждать нечего.</p>{% endif %}
   </div>

@@ -1,5 +1,5 @@
-# -*- coding: utf-8 -*-
 """Конфигурация, настройки, база заданий, авторизация и фоновые обработчики."""
+import contextlib
 import copy
 import ctypes
 import datetime as dt
@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import shutil
@@ -45,11 +46,11 @@ def _build():
     if not b and os.path.isdir(os.path.join(ROOT, ".git")):
         try:
             git = ["git", "-c", f"safe.directory={ROOT}", "-C", ROOT]
-            r = subprocess.run(git + ["log", "-1", "--format=%h %cs"], capture_output=True, text=True, timeout=5)
+            r = subprocess.run(git + ["log", "-1", "--format=%h %cs"], capture_output=True, text=True, timeout=5, check=False)
             b = r.stdout.strip() if r.returncode == 0 else ""
             if b:
                 d = subprocess.run(git + ["status", "--porcelain", "--untracked-files=no", "--", ".", ":!dist"], capture_output=True,
-                                   text=True, timeout=5)
+                                   text=True, timeout=5, check=False)
                 if d.returncode == 0 and d.stdout.strip():         # незафиксированные изменения — «+» у коммита
                     c, _, day = b.partition(" ")
                     b = f"{c}+ {day}"
@@ -77,7 +78,7 @@ def build_label(build=None):
 
 
 VERSION_FULL = VERSION + (f" ({build_label()})" if BUILD else "")
-DATA = os.environ.get("KORREKTOR_DATA", os.path.join(ROOT, "data"))
+DATA = os.path.abspath(os.environ.get("KORREKTOR_DATA") or os.path.join(ROOT, "data"))
 JOBS = os.path.join(DATA, "jobs")
 BATCHES = os.path.join(DATA, "batches")
 SETTINGS_FILE = os.path.join(DATA, "settings.json")
@@ -171,8 +172,8 @@ def _load_settings_file():
             with open(SETTINGS_FILE, encoding="utf-8") as fh:
                 saved = json.load(fh)
             if not isinstance(saved, dict):
-                raise ValueError("ожидается JSON-объект")
-        except Exception:  # noqa
+                raise TypeError("ожидается JSON-объект")
+        except Exception:
             log.exception("settings.json поврежден, используются значения по умолчанию")
             saved = {}
     for k, v in saved.items():                        # значения проверяются по схеме: испорченный файл не роняет проверки
@@ -245,7 +246,7 @@ def coerce(key, raw):
     if t == "float":
         try:
             v = float(str(raw).replace(",", "."))
-            if v != v or v in (float("inf"), float("-inf")):
+            if not math.isfinite(v):
                 raise ValueError
         except ValueError:
             return s["default"]
@@ -306,17 +307,59 @@ def _enable_wal():
         log.exception("база данных: режим WAL не включен")
 
 
-def init_db():
-    from . import users
-    _enable_wal()
-    users.init()
-    old = os.path.join(APP_DIR, "prompts", "custom_prompt.md")     # перенос из версий до 1.2
-    if os.path.exists(old) and not os.path.exists(CUSTOM_PROMPT):
+_service_lock = None
+INTERRUPTED_UPLOAD = "загрузка прервана перезапуском службы"
+
+
+def _claim_service():
+    """Один владелец очереди и планировщиков на папку данных. До любых миграций или восстановления очереди."""
+    import fcntl
+    global _service_lock
+    path = os.path.join(DATA, ".service.lock")
+    with _lock:
+        if _service_lock and _service_lock[0:2] == (os.getpid(), path):
+            return
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            if not isinstance(exc, BlockingIOError):
+                raise
+            raise RuntimeError("Папка данных уже занята другим процессом Корректора. "
+                               "Запускайте один процесс веб-сервера, число обработчиков меняйте в настройках.") from exc
+        if _service_lock:
+            os.close(_service_lock[2])
+        _service_lock = (os.getpid(), path, fd)
+
+
+def _import_prompt(c, legacy_prompt):
+    # После переноса администратор может явно выбрать встроенный промпт.
+    # Отсутствие файла в данных тогда не означает, что миграцию надо повторить.
+    if c.execute("SELECT 1 FROM app_meta WHERE key='prompt_migrated'").fetchone():
+        return
+    old = legacy_prompt if legacy_prompt is not None else os.path.join(APP_DIR, "prompts", "custom_prompt.md")
+    if legacy_prompt is None and not os.path.isfile(old):
+        return
+    if os.path.isfile(old) and not os.path.exists(CUSTOM_PROMPT):
         try:
             shutil.copy(old, CUSTOM_PROMPT)
         except OSError:
+            if legacy_prompt is not None:
+                raise
             log.warning("не удалось перенести custom_prompt.md в папку данных")
+            return
+    c.execute("INSERT OR IGNORE INTO app_meta VALUES('prompt_migrated',1)")
+
+
+def init_db(*, legacy_prompt=None):
+    from . import users
+    _claim_service()
+    _enable_wal()
+    users.init()
     with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS app_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
+        _import_prompt(c, legacy_prompt)
         c.execute("""CREATE TABLE IF NOT EXISTS jobs(
             id INTEGER PRIMARY KEY AUTOINCREMENT, batch TEXT, name TEXT, filename TEXT, created TEXT,
             status TEXT, progress REAL DEFAULT 0, step TEXT DEFAULT '', pages INTEGER DEFAULT 0,
@@ -326,28 +369,51 @@ def init_db():
         for col, ddl in (("started", "TEXT"), ("owner", "TEXT DEFAULT ''"), ("author", "TEXT DEFAULT ''"),
                          ("department", "TEXT DEFAULT ''"), ("doc_type", "TEXT DEFAULT ''"),   # миграции 1.0–1.2
                          ("beat", "REAL DEFAULT 0"),           # 1.6: время последних признаков работы задания
-                         ("attempts", "INTEGER DEFAULT 0")):   # сколько раз подряд задание бралось в работу
+                         ("attempts", "INTEGER DEFAULT 0"),    # сколько раз подряд задание бралось в работу
+                         ("attempt_id", "INTEGER DEFAULT 0"),  # монотонный номер запуска, не обнуляется при повторе
+                         ("source_name", "TEXT DEFAULT ''"), ("source_sha256", "TEXT DEFAULT ''"),
+                         ("generation", "INTEGER DEFAULT 0"), ("restore_base", "INTEGER NOT NULL DEFAULT 0"),
+                         ("revision", "INTEGER DEFAULT 0"),
+                         ("report_revision", "INTEGER DEFAULT 0")):
             if col not in cols:
                 c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
         c.execute("CREATE INDEX IF NOT EXISTS jobs_batch ON jobs(batch)")
         c.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status)")
+        # До появления версий решения сохранялись без пересборки. При первом скачивании
+        # нужен новый отчет, даже если предыдущая миграция уже добавила два нулевых счетчика.
+        # Оригиналы старых заданий также не имели контрольной суммы. Повторный запуск
+        # init_db не меняет уже обновленные версии, файлы согласованных заданий не трогаем.
+        c.execute("UPDATE jobs SET revision=1 WHERE status='done' AND generation=0 AND revision=0 "
+                  "AND report_revision=0 AND COALESCE(source_sha256,'')=''")
         # задание, на котором служба уже несколько раз аварийно завершалась, снова в очередь не ставится:
         # иначе оно первым уходит в работу после каждого перезапуска и роняет службу по кругу
         c.execute("UPDATE jobs SET status='failed', step='Ошибка', progress=0, error=? "
                   "WHERE status='running' AND attempts>=?",
-                  (f"обработка {MAX_ATTEMPTS} раза подряд прерывалась остановкой или аварийным завершением службы — "
+                  ((f"обработка {MAX_ATTEMPTS} раза подряд прерывалась остановкой или аварийным завершением службы — "
                    "задание снято с очереди. Проверьте журнал службы; перезапустить проверку можно кнопкой "
-                   "«Проверить заново»",
+                   "«Проверить заново»"),
                    MAX_ATTEMPTS))
-        c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'")
-        c.execute("UPDATE jobs SET status='failed', error='загрузка прервана перезапуском службы', step='Ошибка' "
-                  "WHERE status='uploading'")
+        c.execute("UPDATE jobs SET status='queued', progress=0, step='В очереди' WHERE status='running'")
+        c.execute("UPDATE jobs SET status='failed', error=?, step='Ошибка' WHERE status='uploading'",
+                  (INTERRUPTED_UPLOAD,))
+        interrupted = c.execute("SELECT id,status FROM jobs WHERE status IN ('restarting','deleting')").fetchall()
     from . import workflow
     workflow.init()
+    for row in interrupted:
+        if row["status"] == "deleting":
+            delete_job(row["id"])
+        else:
+            with state_lock(row["id"]):
+                _reset_job(row["id"], None)
 
 
 def job_dir(jid):
     return os.path.join(JOBS, str(jid))
+
+
+def edit_generation(job):
+    """Публичная версия меняется при восстановлении. В отпечатке согласования остается исходный номер."""
+    return job.get("restore_base", 0) + job.get("generation", 0)
 
 
 def get_job(jid):
@@ -382,40 +448,93 @@ def list_jobs(limit=500, batch=None, owner=None):
     return rows
 
 
-def update_job(jid, **kw):
+def update_job(jid, *, expected_attempt=None, **kw):
     if not kw:
         return
     keys = ", ".join(f"{k}=?" for k in kw)
+    where = "id=?"
+    args = [*kw.values(), jid]
+    if expected_attempt is not None:
+        where += " AND attempt_id=?"
+        args.append(expected_attempt)
     with db() as c:
-        c.execute(f"UPDATE jobs SET {keys} WHERE id=?", (*kw.values(), jid))
+        return c.execute(f"UPDATE jobs SET {keys} WHERE {where}", args).rowcount == 1
 
 
-def create_job(batch, name, filename, size, settings, owner="", author="", department="", doc_type=""):
+def create_job(batch, name, filename, size, settings, owner="", author="", department="", doc_type="",
+               source_name="", source_sha256=""):
     with db() as c:
         cur = c.execute("INSERT INTO jobs(batch,name,filename,created,status,size,settings,owner,author,department,"
-                        "doc_type) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        "doc_type,source_name,source_sha256) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (batch, name, filename, dt.datetime.now().isoformat(timespec="seconds"), "uploading", size,
-                         json.dumps(settings, ensure_ascii=False), owner, author, department, doc_type))
+                         json.dumps(settings, ensure_ascii=False), owner, author, department, doc_type, source_name,
+                         source_sha256))
         return cur.lastrowid
 
 
 def claim_idle(jid, status):
     """Атомарно переводит задание, которое сейчас не обрабатывается, в служебное состояние (удаление, перезапуск):
     обработчик не успеет взять его в работу между проверкой и действием. → True, если удалось."""
-    with _lock:
-        with db() as c:
-            return c.execute("UPDATE jobs SET status=? WHERE id=? AND status IN ('done', 'failed', 'queued')",
-                             (status, jid)).rowcount == 1
+    with state_lock(jid), _lock, db() as c:
+        return c.execute("UPDATE jobs SET status=?,attempt_id=attempt_id+1 "
+                         "WHERE id=? AND status IN ('done', 'failed', 'queued')", (status, jid)).rowcount == 1
 
 
 def delete_job(jid):
-    shutil.rmtree(job_dir(jid), ignore_errors=True)
-    with db() as c:
-        c.execute("DELETE FROM jobs WHERE id=?", (jid,))
+    from . import batch
+    with state_lock(jid):
+        job = get_job(jid)
+        if not job:
+            return
+        if job.get("batch"):
+            batch.invalidate(job["batch"])
         try:
-            c.execute("DELETE FROM job_events WHERE job=?", (jid,))   # история согласования удаленного задания
-        except sqlite3.OperationalError:
+            shutil.rmtree(job_dir(jid))
+        except FileNotFoundError:
             pass
+        with db() as c:
+            c.execute("DELETE FROM jobs WHERE id=?", (jid,))
+            c.execute("DELETE FROM job_events WHERE job=?", (jid,))
+
+
+def restart_job(jid, request=None):
+    """Фиксируем намерение до очистки, чтобы init_db мог завершить перезапуск после сбоя."""
+    with state_lock(jid):
+        if not claim_idle(jid, "restarting"):
+            return False
+        _reset_job(jid, request)
+    kick()
+    return True
+
+
+def _reset_job(jid, request):
+    from . import batch, workflow
+    from .pipeline import office
+    job = get_job(jid)
+    if not job or job["status"] != "restarting":
+        return
+    if job.get("batch"):
+        batch.invalidate(job["batch"])
+    workflow.reset(request, jid, "документ проверен заново")
+    error = ""
+    try:
+        d = job_dir(jid)
+        keep = {STATE_LOCK, os.path.basename(office.checked_source(d, job))}
+        for entry in os.scandir(d):
+            if entry.name not in keep:
+                if entry.is_dir(follow_symlinks=False):
+                    shutil.rmtree(entry.path)
+                else:
+                    os.remove(entry.path)
+    except (OSError, RuntimeError) as e:
+        error = "ошибка при подготовке новой проверки: " + explain_error(e)
+    with _lock:
+        CANCEL.discard(jid)
+        with db() as c:
+            c.execute("UPDATE jobs SET status=?, progress=0, step=?, error=?, attempts=0, beat=0, "
+                      "started=NULL, finished=NULL, pages=0, findings=0, verify_ok=0, verify_score='', "
+                      "generation=generation+1, revision=0, report_revision=0 WHERE id=? AND status='restarting'",
+                      ("failed" if error else "queued", "Ошибка" if error else "В очереди", error, jid))
 
 
 class _StateLock:
@@ -463,6 +582,25 @@ def state_lock(jid):
         if lk is None:
             lk = _state_locks[int(jid)] = _StateLock(jid)
         return lk
+
+
+@contextlib.contextmanager
+def bulk_state_lock(jids):
+    """Не даем изменить уже сверенные версии до конца массовой записи."""
+    import fcntl
+    if len(jids) == 1:
+        with state_lock(next(iter(jids))):
+            yield
+        return
+    # Веб-процесс один. Его потоки захватывают RLock в одном порядке, а общая
+    # блокировка с app.worker исключает запись сводки из дочернего процесса.
+    # Не открываем до 5000 файлов .state.lock одновременно.
+    with contextlib.ExitStack() as locks:
+        for jid in sorted(jids):
+            locks.enter_context(state_lock(jid).rlock)
+        with open(os.path.join(BATCHES, ".summary.lock"), "a+") as summary:
+            fcntl.flock(summary, fcntl.LOCK_SH)
+            yield
 
 
 def load_state(jid):
@@ -569,20 +707,19 @@ CANCEL = set()                      # задания, которые польз�
 def cancel_job(jid):
     """Остановка задания: из очереди — сразу, выполняющееся — при ближайшей проверке (обычно 1–2 секунды; запрос
     к модели прерывается с разрывом соединения). → 'stopped', 'stopping' или None (задание уже завершено)."""
-    with _lock:
-        with db() as c:
-            if c.execute("UPDATE jobs SET status='failed', error=?, step='Остановлено' WHERE id=? AND status='queued'",
-                         ("остановлено пользователем до начала проверки", jid)).rowcount:
-                return "stopped"
-            row = c.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()
-            if not row or row["status"] != "running":
-                return None
-            if jid not in BUSY:             # «выполняется» в базе, но обработчика нет — сразу помечается остановленным
-                c.execute("UPDATE jobs SET status='failed', error=?, step='Остановлено' WHERE id=?",
-                          ("остановлено пользователем (обработчик задания не найден)", jid))
-                return "stopped"
-            CANCEL.add(jid)
-            return "stopping"
+    with _lock, db() as c:
+        if c.execute("UPDATE jobs SET status='failed', error=?, step='Остановлено' WHERE id=? AND status='queued'",
+                     ("остановлено пользователем до начала проверки", jid)).rowcount:
+            return "stopped"
+        row = c.execute("SELECT status,attempt_id FROM jobs WHERE id=?", (jid,)).fetchone()
+        if not row or row["status"] != "running":
+            return None
+        if BUSY.get(jid) != row["attempt_id"]:
+            c.execute("UPDATE jobs SET status='failed', error=?, step='Остановлено' WHERE id=?",
+                      ("остановлено пользователем (обработчик задания не найден)", jid))
+            return "stopped"
+        CANCEL.add(jid)
+        return "stopping"
 
 
 MAX_ATTEMPTS = 3                    # столько раз подряд задание может прерваться остановкой службы, потом — «Ошибка»
@@ -612,15 +749,18 @@ def _process(jid):
         _run_job(jid)
     elif _supervise(jid) == "interrupted":
         return                                       # служба останавливается: без уведомлений и сводки пакета
+    latest = get_job(jid)
+    if not latest or latest["attempt_id"] != job["attempt_id"] or latest["status"] not in ("done", "failed"):
+        return                                       # уже удалено или отправлено на повторную проверку
     try:
         from . import notify
         notify.job_event_async(jid)
-    except Exception:  # noqa
+    except Exception:
         log.exception("уведомления")
     if job.get("batch"):                             # сводка пакета — и при ошибке последнего задания
         try:
             finish_batch(job["batch"])
-        except Exception:  # noqa
+        except Exception:
             log.exception("сводка пакета %s", job["batch"])
     trim_memory()
 
@@ -636,7 +776,9 @@ def _job_log_line(jid, msg):
 def _spawn(args):
     """Дочерний процесс Python с кодом сервиса. Своя группа процессов: при остановке завершаются и его
     собственные дочерние процессы (extract.py, hunspell)."""
-    env = dict(os.environ, KORREKTOR_PARENT_PID=str(os.getpid()), PYTHONFAULTHANDLER="1")
+    env = dict(os.environ, KORREKTOR_PARENT_PID=str(os.getpid()), KORREKTOR_DATA=DATA, PYTHONFAULTHANDLER="1")
+    if args[0] == "job" and args[1] in BUSY:
+        env["KORREKTOR_ATTEMPT_ID"] = str(BUSY[args[1]])
     return subprocess.Popen([sys.executable, "-m", "app.worker"] + [str(a) for a in args], cwd=ROOT,
                             stdin=subprocess.DEVNULL, env=env, start_new_session=True)
 
@@ -667,18 +809,25 @@ def _death_reason(rc, cancelled):
 
 def _supervise(jid):
     """→ "interrupted", если процесс задания прерван остановкой службы (задание возвращено в очередь)."""
+    job = get_job(jid)
+    if not job:
+        return None
+    attempt = job["attempt_id"]
     try:
-        return _supervise_inner(jid)
+        return _supervise_inner(jid, attempt)
     finally:
-        CANCEL.discard(jid)
+        with _lock:
+            if BUSY.get(jid) == attempt:
+                CANCEL.discard(jid)
 
 
-def _supervise_inner(jid):
+def _supervise_inner(jid, attempt):
     try:
         os.makedirs(job_dir(jid), exist_ok=True)
         proc = _spawn(["job", jid])
     except OSError as e:
-        update_job(jid, status="failed", step="Ошибка", error="процесс обработки не запустился: " + explain_error(e),
+        update_job(jid, expected_attempt=attempt, status="failed", step="Ошибка",
+                   error="процесс обработки не запустился: " + explain_error(e),
                    finished=dt.datetime.now().isoformat(timespec="seconds"))
         return None
     cancel_at = None
@@ -689,7 +838,7 @@ def _supervise_inner(jid):
                 break
             except subprocess.TimeoutExpired:
                 pass
-            if jid in CANCEL:
+            if jid in CANCEL and BUSY.get(jid) == attempt:
                 if cancel_at is None:                    # мягкая остановка: процесс завершит этап и запишет итог
                     cancel_at = time.time()
                     try:
@@ -708,9 +857,9 @@ def _supervise_inner(jid):
         except Exception:  # noqa
             pass
     rc = proc.returncode
-    cancelled = jid in CANCEL
+    cancelled = jid in CANCEL and BUSY.get(jid) == attempt
     row = get_job(jid)
-    if not row or row["status"] != "running":          # процесс записал итог сам
+    if not row or row["attempt_id"] != attempt or row["status"] != "running":
         return None
     if not cancelled and rc in (EXIT_INTERRUPTED, -getattr(signal, "SIGTERM", 15)):
         # остановка службы (systemd шлет SIGTERM всем ее процессам сразу): задание не «ошибка» — оно остается
@@ -718,14 +867,18 @@ def _supervise_inner(jid):
         _job_log_line(jid, "■ Обработка прервана остановкой службы — задание продолжится после ее запуска")
         log.warning("задание %s: обработка прервана остановкой службы", jid)
         with db() as c:
-            c.execute("UPDATE jobs SET step=?, attempts=MAX(COALESCE(attempts, 1) - 1, 0) WHERE id=?",
-                      ("Прервано остановкой службы", jid))
+            c.execute("UPDATE jobs SET step=?, attempts=MAX(COALESCE(attempts, 1) - 1, 0) "
+                      "WHERE id=? AND attempt_id=? AND status='running'", ("Прервано остановкой службы", jid, attempt))
         # служба не останавливается (процесс задания завершили вручную) — через полминуты задание снова в очереди;
         # при настоящей остановке веб-сервер к этому времени уже завершен
         time.sleep(INTERRUPT_REQUEUE)
-        with db() as c:
-            c.execute("UPDATE jobs SET status='queued', progress=0, step='В очереди' WHERE id=? AND status='running'",
-                      (jid,))
+        with _lock, db() as c:
+            if jid in CANCEL and BUSY.get(jid) == attempt:
+                c.execute("UPDATE jobs SET status='failed', step='Остановлено', error='остановлено пользователем' "
+                          "WHERE id=? AND attempt_id=? AND status='running'", (jid, attempt))
+            else:
+                c.execute("UPDATE jobs SET status='queued', progress=0, step='В очереди' "
+                          "WHERE id=? AND attempt_id=? AND status='running'", (jid, attempt))
         kick()
         return "interrupted"
     msg = _death_reason(rc, cancelled)
@@ -734,7 +887,7 @@ def _supervise_inner(jid):
         log.info("задание %s: остановлено пользователем (процесс завершен принудительно)", jid)
     else:
         log.error("задание %s: %s (код процесса %s)", jid, msg, rc)
-    update_job(jid, status="failed", error=msg[:500], step="Остановлено" if cancelled else "Ошибка",
+    update_job(jid, expected_attempt=attempt, status="failed", error=msg[:500], step="Остановлено" if cancelled else "Ошибка",
                finished=dt.datetime.now().isoformat(timespec="seconds"))
     return None
 
@@ -785,18 +938,31 @@ def limit_malloc_arenas():
 
 def _run_job(jid):
     """Обработка задания (в процессе app.worker или, при KORREKTOR_JOB_PROCESS=0, в потоке веб-сервера)."""
-    from .pipeline import run
-    from .pipeline.common import Cancelled
     job = get_job(jid)
     if not job:
         return
-    d = job_dir(jid)
-    try:
-        os.makedirs(d, exist_ok=True)
-        logf = open(os.path.join(d, "job.log"), "a", encoding="utf-8")
-    except OSError as e:
-        update_job(jid, status="failed", error="журнал задания не открывается: " + explain_error(e), step="Ошибка")
+    attempt = int(os.environ.get("KORREKTOR_ATTEMPT_ID", job["attempt_id"]))
+    if job["attempt_id"] != attempt:
         return
+
+    def write(**kw):
+        return update_job(jid, expected_attempt=attempt, **kw)
+
+    d = job_dir(jid)
+    with contextlib.ExitStack() as files:
+        try:
+            os.makedirs(d, exist_ok=True)
+            logf = files.enter_context(open(os.path.join(d, "job.log"), "a", encoding="utf-8"))
+        except OSError as e:
+            write(status="failed", error="журнал задания не открывается: " + explain_error(e), step="Ошибка")
+            return
+        _run_logged_job(jid, job, d, write, logf)
+
+
+def _run_logged_job(jid, job, d, write, logf):
+    from .pipeline import run
+    from .pipeline.common import Cancelled
+
     wlock = threading.Lock()
     beat = {"t": 0.0, "line": time.time()}
     t_start = time.time()
@@ -808,7 +974,7 @@ def _run_job(jid):
         if now - beat["t"] >= 3:                     # признак работы — не чаще раза в 3 секунды
             beat["t"] = now
             try:
-                update_job(jid, beat=now)
+                write(beat=now)
             except sqlite3.Error:
                 pass
 
@@ -816,6 +982,8 @@ def _run_job(jid):
         line = f"{dt.datetime.now():%H:%M:%S} {msg}"
         beat["line"] = time.time()
         with wlock:
+            if quiet.is_set():
+                return
             try:
                 logf.write(line + "\n")
                 logf.flush()
@@ -838,7 +1006,7 @@ def _run_job(jid):
             stage.update(name=step, t=now)
             timing.append([step, now])
         beat["t"] = now
-        update_job(jid, progress=round(p, 3), step=step, beat=now)
+        write(progress=round(p, 3), step=step, beat=now)
 
     def status(msg):
         """Строка состояния без записи в журнал (ход ожидания ответа модели)."""
@@ -847,7 +1015,7 @@ def _run_job(jid):
         now = time.time()
         beat["t"] = now
         try:
-            update_job(jid, step=str(msg)[:300], beat=now)
+            write(step=str(msg)[:300], beat=now)
         except sqlite3.Error:
             pass
 
@@ -861,8 +1029,8 @@ def _run_job(jid):
             if now - beat["line"] >= 60:
                 jlog(f"  … этап «{stage['name']}» идет {dur(now - stage['t'])}")
 
-    update_job(jid, status="running", progress=0.01, step="Запуск", beat=t_start,
-               started=dt.datetime.now().isoformat(timespec="seconds"), error="")
+    write(status="running", progress=0.01, step="Запуск", beat=t_start,
+          started=dt.datetime.now().isoformat(timespec="seconds"), error="")
     threading.Thread(target=watchdog, daemon=True, name=f"job-{jid}-watchdog").start()
     try:
         st = load_settings()
@@ -871,8 +1039,8 @@ def _run_job(jid):
         except ValueError:
             jlog("⚠ настройки задания повреждены — используются общие настройки")
         from .pipeline import office
-        if not os.path.exists(os.path.join(d, "source.pdf")) and not office.find_source(d):
-            raise RuntimeError("исходный файл задания не найден (удален или не восстановлен из копии)")
+        source = office.checked_source(d, job)
+        st.update(_source_name=os.path.basename(source), _source_sha256=job.get("source_sha256") or "")
         prov = st.get("ai_provider")
         use_ai = st.get("mode") == "rules_ai" or (st.get("mode", "auto") == "auto" and prov not in (None, "", "none"))
         jlog(f"■ Задание № {jid}: «{job.get('filename')}», " + f"{(job.get('size') or 0) / 2 ** 20:.1f}".replace(".", ",")
@@ -885,31 +1053,30 @@ def _run_job(jid):
         v = state["verify"]
         jlog(f"■ Готово за {dur(time.time() - t_start)}: замечаний в отчете {v.get('count', 0)}, машинная проверка "
              f"{v.get('passed', 0)}/{v.get('total', 0)}" + ("" if v.get("ok") else " — отчет не принят"))
-        update_job(jid, status="done", progress=1, step="Готово", pages=state["pages"],
-                   findings=v.get("count", 0), verify_ok=1 if v.get("ok") else 0,
-                   verify_score=f"{v.get('passed', 0)}/{v.get('total', 0)}", error=v.get("error") or "",
-                   finished=dt.datetime.now().isoformat(timespec="seconds"), beat=time.time())
         _save_timing(d, timing)
+        write(status="done", progress=1, step="Готово", pages=state["pages"],
+              findings=v.get("count", 0), verify_ok=1 if v.get("ok") else 0,
+              verify_score=f"{v.get('passed', 0)}/{v.get('total', 0)}", error=v.get("error") or "",
+              finished=dt.datetime.now().isoformat(timespec="seconds"), beat=time.time())
     except Cancelled:
         jlog(f"■ Остановлено пользователем на этапе «{stage['name']}» через {dur(time.time() - t_start)} после запуска")
-        update_job(jid, status="failed", error="остановлено пользователем", step="Остановлено",
-                   finished=dt.datetime.now().isoformat(timespec="seconds"))
-    except BaseException as e:  # noqa — любая ошибка (и MemoryError) завершает задание с понятной причиной
+        write(status="failed", error="остановлено пользователем", step="Остановлено",
+              finished=dt.datetime.now().isoformat(timespec="seconds"))
+    except BaseException as e:  # любая ошибка (и MemoryError) завершает задание с понятной причиной
         msg = explain_error(e)
         jlog(f"✗ ОШИБКА на этапе «{stage['name']}»: {msg}")
         jlog("Подробности для администратора:\n" + traceback.format_exc())
         try:
-            update_job(jid, status="failed", error=f"{msg} (этап «{stage['name']}»)"[:500], step="Ошибка",
-                       finished=dt.datetime.now().isoformat(timespec="seconds"))
-        except Exception:  # noqa
+            write(status="failed", error=f"{msg} (этап «{stage['name']}»)"[:500], step="Ошибка",
+                  finished=dt.datetime.now().isoformat(timespec="seconds"))
+        except Exception:
             log.exception("задание %s: статус ошибки не записан", jid)
         if not isinstance(e, Exception):
             raise                                    # KeyboardInterrupt, SystemExit — не глотаются
     finally:
-        quiet.set()
-        CANCEL.discard(jid)
         with wlock:
-            logf.close()
+            quiet.set()
+        CANCEL.discard(jid)
 
 
 def _save_timing(d, timing):
@@ -918,14 +1085,43 @@ def _save_timing(d, timing):
         rows = [{"step": st, "sec": round((timing[i + 1][1] if i + 1 < len(timing) else end) - t0, 2)}
                 for i, (st, t0) in enumerate(timing)]
         write_json_atomic(os.path.join(d, "timing.json"), rows)
-    except Exception:  # noqa
+    except Exception:
         log.exception("timing.json")
 
 
 PAUSED = threading.Event()          # пауза очереди: восстановление из резервной копии
 RESTORING = threading.Event()       # идет замена данных и базы: веб-запросы ждут (между копированием базы и миграцией
                                     # схема может быть старой — чтение новых столбцов завершилось бы ошибкой)
-BUSY = set()                        # задания, которые обрабатываются прямо сейчас
+BUSY = {}                           # задание → номер попытки, которой принадлежит обработчик
+_activity = threading.Condition()
+_active = 0
+
+
+@contextlib.contextmanager
+def service_activity():
+    """Допуск запросов и фоновых пересборок. Блокировка не удерживается во время самой работы."""
+    global _active
+    with _activity:
+        admitted = not PAUSED.is_set()
+        if admitted:
+            _active += 1
+    try:
+        yield admitted
+    finally:
+        if admitted:
+            with _activity:
+                _active -= 1
+                if not _active:
+                    _activity.notify_all()
+
+
+def pause_service(wait):
+    """Закрываем вход и даем уже принятым запросам закончиться до страховочной копии."""
+    with _lock, _activity:
+        PAUSED.set()
+    with _activity:
+        if not _activity.wait_for(lambda: not _active, timeout=min(2, wait)):
+            raise RuntimeError("Есть незавершенные запросы. Дождитесь сохранения изменений и повторите восстановление")
 
 
 def worker_loop():
@@ -937,12 +1133,16 @@ def worker_loop():
         try:
             with _lock:
                 with db() as c:
-                    r = None if PAUSED.is_set() else \
-                        c.execute("SELECT id FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
-                    if r and c.execute("UPDATE jobs SET status='running', attempts=COALESCE(attempts, 0)+1 "
+                    r = None if PAUSED.is_set() else next(
+                        (row for row in c.execute("SELECT id,attempt_id FROM jobs WHERE status='queued' ORDER BY id")
+                         if row["id"] not in BUSY), None)
+                    if r and c.execute("UPDATE jobs SET status='running', attempts=COALESCE(attempts, 0)+1, "
+                                       "attempt_id=attempt_id+1 "
                                        "WHERE id=? AND status='queued'", (r["id"],)).rowcount:
                         jid = r["id"]
-                        BUSY.add(jid)                # под той же блокировкой, что и «Остановить» (cancel_job)
+                        attempt = r["attempt_id"] + 1
+                if jid:                              # только после фиксации записи, под блокировкой cancel_job
+                    BUSY[jid] = attempt
         except sqlite3.Error:
             log.exception("очередь заданий")
             time.sleep(5)
@@ -950,16 +1150,19 @@ def worker_loop():
         if jid:
             try:
                 _process(jid)
-            except Exception:  # noqa — поток-обработчик не должен завершаться
+            except Exception:  # поток-обработчик не должен завершаться
                 log.exception("обработчик: задание %s", jid)
                 try:
                     with db() as c:                  # итог, уже записанный процессом задания, не затирается
                         c.execute("UPDATE jobs SET status='failed', error=?, step='Ошибка' WHERE id=? AND "
-                                  "status='running'", ("внутренняя ошибка обработчика", jid))
+                                  "status='running' AND attempt_id=?", ("внутренняя ошибка обработчика", jid, attempt))
                 except Exception:  # noqa
                     pass
             finally:
-                BUSY.discard(jid)
+                with _lock:
+                    if BUSY.get(jid) == attempt:
+                        BUSY.pop(jid)
+                        CANCEL.discard(jid)
             continue
         _queue_event.wait(5)
         _queue_event.clear()
@@ -982,6 +1185,30 @@ def expired_jobs(st, now=None):
     return out
 
 
+def delete_expired(job):
+    """Повторно проверяем срок и версию в той же операции, что и захват задания для удаления."""
+    jid = job["id"]
+    with state_lock(jid):
+        with _lock:
+            st = load_settings()
+            days = int(st.get("retention_days") or 0)
+            if not days or PAUSED.is_set() or jid in BUSY:
+                return False
+            limit = (dt.datetime.now() - dt.timedelta(days=days)).isoformat()
+            with db() as c:
+                changed = c.execute(
+                    "UPDATE jobs SET status='deleting', attempt_id=attempt_id+1 "
+                    "WHERE id=? AND status=? AND status IN ('done','failed') AND generation+restore_base=? AND revision=? "
+                    "AND created IS ? AND finished IS ? AND COALESCE(NULLIF(finished,''),created) < ? "
+                    "AND (?=0 OR COALESCE(wf_state,'') NOT IN ('review','returned','approved'))",
+                    (jid, job["status"], edit_generation(job), job["revision"], job["created"], job.get("finished"),
+                     limit, bool(st.get("workflow_enabled")))).rowcount
+        if not changed:
+            return False
+        delete_job(jid)
+        return True
+
+
 def memory_loop():
     """Раз в минуту — вернуть системе память, занятую рисованием страниц в веб-сервере (см. release_pdf_memory)."""
     from .pipeline.common import release_pdf_memory
@@ -989,7 +1216,7 @@ def memory_loop():
         time.sleep(60)
         try:
             release_pdf_memory()
-        except Exception:  # noqa
+        except Exception:
             log.exception("освобождение памяти")
 
 
@@ -1000,11 +1227,11 @@ def cleanup_loop():
             continue
         try:
             for j in expired_jobs(load_settings()):
-                delete_job(j["id"])
-                log.info("Удалено устаревшее задание %s", j["id"])
+                if delete_expired(j):
+                    log.info("Удалено устаревшее задание %s", j["id"])
             from . import users
             users.cleanup_audit(int(load_settings().get("audit_days") or 365))
-        except Exception:  # noqa
+        except Exception:
             log.exception("очистка")
         trim_memory()
         time.sleep(3600)
@@ -1022,13 +1249,14 @@ def apply_log_level(st=None):
 
 def start_workers():
     global _started
-    if not _started:
+    with _lock:
+        _claim_service()
+        if _started:
+            return
         limit_malloc_arenas()
-    init_db()
-    apply_log_level()
-    if _started:
-        return
-    _started = True
+        init_db()
+        apply_log_level()
+        _started = True
     n = int(load_settings().get("workers") or 1)
     for _ in range(max(1, n)):
         threading.Thread(target=worker_loop, daemon=True).start()

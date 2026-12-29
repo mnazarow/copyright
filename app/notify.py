@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Уведомления: электронная почта (SMTP), Telegram, вебхук; еженедельная сводка."""
 import datetime as dt
 import hashlib
@@ -236,8 +235,8 @@ def digest_text(st):
     bad = [r for r in cur["density"] if goal and (r["density"] or 0) > goal][:10]
     lines = [f"Документов: {k['docs']} (неделей ранее {p['docs']}), страниц: {k['pages']}",
              f"Замечаний на 10 страниц: {k['density'] if k['density'] is not None else '—'}{ch(k['density'], p['density'])}",
-             f"Точность замечаний: {k['precision'] if k['precision'] is not None else '—'} %, отчетов 25/25: "
-             f"{k['verify_rate'] if k['verify_rate'] is not None else '—'} %"]
+             (f"Точность замечаний: {k['precision'] if k['precision'] is not None else '—'} %, отчетов 25/25: "
+             f"{k['verify_rate'] if k['verify_rate'] is not None else '—'} %")]
     if cur["top_rules"]:
         lines.append("Частые ошибки: " + ", ".join(f"{r['label']} ({r['n']})" for r in cur["top_rules"][:5]))
     if bad:
@@ -333,7 +332,8 @@ def _correctors_of(dept):
 def send_reminders(st, force=False, only=None):
     """→ сводка: сколько документов, писем, итог по каналам. only — номер одного задания (кнопка «Напомнить»)."""
     try:
-        sent = json.load(open(REMIND_FILE, encoding="utf-8"))
+        with open(REMIND_FILE, encoding="utf-8") as stream:
+            sent = json.load(stream)
     except (OSError, ValueError):
         sent = {}
     today = dt.date.today()

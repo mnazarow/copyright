@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Орфография: словарь Hunspell (офлайн) и LanguageTool (по желанию)."""
 import re
 import shutil
@@ -36,7 +35,7 @@ def _candidates(idx):
                 if text[m.end():m.end() + 1] == "." and len(w) <= 7:
                     continue                      # сокращение: «отопл.», «нерж.»
                 freq[w.lower()] += 1
-                occ.setdefault(w, []).append((page, text))
+                occ.setdefault(w, []).append((page, ln, m.start(1)))
     return occ, freq
 
 
@@ -54,7 +53,7 @@ def hunspell(idx, st, log=print):
         return []
     d = st.get("hunspell_dict") or "ru_RU"
     try:
-        r = subprocess.run(["hunspell", "-i", "utf-8", "-d", d, "-a"], input="\n".join(words), capture_output=True,
+        r = subprocess.run(["hunspell", "-i", "utf-8", "-d", d, "-a"], check=False, input="\n".join(words), capture_output=True,
                            text=True, encoding="utf-8", timeout=120)
     except Exception as e:  # noqa
         log(f"Hunspell: ошибка запуска: {e}")
@@ -77,17 +76,19 @@ def hunspell(idx, st, log=print):
             continue
         if not sug:
             continue                      # совсем неизвестное слово без вариантов — скорее термин
-        for page, text in occ.get(w, [])[:3]:
+        for page, ln, start in occ.get(w, [])[:3]:
+            text = ln["text"]
             if st.get("hunspell_action") == "fix":
                 good = sug[0]
                 H.append(hit("spell", page, text, w, good, "Орфография",
                              f"Слова «{w}» нет в словаре; исправлено по первому варианту словаря Hunspell "
-                             f"(другие варианты: {', '.join(sug[1:]) or 'нет'}).", group=("spell", w)))
+                             f"(другие варианты: {', '.join(sug[1:]) or 'нет'}).", group=("spell", w),
+                             start=start, row=ln))
             else:
                 H.append(hit("spell", page, text, w, None, AUTHOR,
                              f"Слова «{w}» нет в словаре русского языка. Возможные варианты: {', '.join(sug)}. "
                              "Если это термин или марка, его можно добавить в белый список.",
-                             group=("spell", w, page)))
+                             group=("spell", w, page), start=start, row=ln))
     return H
 
 
@@ -95,7 +96,9 @@ def languagetool(idx, st, log=print, should_stop=None):
     if not st.get("lt_enabled"):
         return []
     import time
+
     import httpx
+
     from .common import Cancelled
     url = (st.get("lt_url") or "").rstrip("/") + "/v2/check"
     disabled = ",".join((st.get("lt_disabled_rules") or "").split())
@@ -134,7 +137,9 @@ def languagetool(idx, st, log=print, should_stop=None):
                              "TYPOGRAPHY": "Типографика", "CASING": "Орфография"}.get(cat, "Грамматика")
                     note = f"{m.get('message', '')} (LanguageTool, правило {rid})."
                     if rep:
-                        H.append(hit("lt", page, text, bad, rep[0], type_, note, group=("lt", page, text, bad)))
+                        H.append(hit("lt", page, text, bad, rep[0], type_, note, group=("lt", page, text, bad),
+                                     start=m["offset"], row=ln))
                     else:
-                        H.append(hit("lt", page, text, bad, None, AUTHOR, note, group=("lt", page, text, bad)))
+                        H.append(hit("lt", page, text, bad, None, AUTHOR, note, group=("lt", page, text, bad),
+                                     start=m["offset"], row=ln))
     return H

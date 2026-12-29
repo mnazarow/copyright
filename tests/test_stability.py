@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Устойчивость службы: задание в отдельном процессе (авария библиотеки или нехватка памяти не роняют сервис),
 задание, на котором служба падала, не крутится по кругу, база в режиме WAL с закрытием соединений, регулярные
 выражения без катастрофического перебора, тайм-ауты модели подряд останавливают проход ИИ."""
@@ -11,13 +10,13 @@ import threading
 import time
 
 import pytest
+from conftest import make_pdf
 from fastapi.testclient import TestClient
+from test_ai import Fake, dump, go, settings
 
 from app import analytics, core
 from app.main import app
 from app.pipeline import llm
-from conftest import make_pdf
-from test_ai import Fake, dump, go, settings
 
 O = {"Origin": "http://testserver"}
 
@@ -134,14 +133,13 @@ def test_state_lock_is_reentrant_and_cross_process(tmp_path):
     jid = core.create_job("", "блок", "блок.pdf", 1, {})
     os.makedirs(core.job_dir(jid), exist_ok=True)
     try:
-        with core.state_lock(jid):
-            with core.state_lock(jid):              # повторный вход в том же потоке
-                code = ("import fcntl,sys; f=open(sys.argv[1],'a'); "
-                        "sys.exit(0 if fcntl.flock(f.fileno(), fcntl.LOCK_EX|fcntl.LOCK_NB) is None else 1)")
-                r = subprocess.run([sys.executable, "-c", code, os.path.join(core.job_dir(jid), core.STATE_LOCK)],
-                                   capture_output=True)
-                assert r.returncode != 0              # другой процесс не может взять блокировку
-        r = subprocess.run([sys.executable, "-c", code, os.path.join(core.job_dir(jid), core.STATE_LOCK)])
+        with core.state_lock(jid), core.state_lock(jid):  # повторный вход в том же потоке
+            code = ("import fcntl,sys; f=open(sys.argv[1],'a'); "
+                    "sys.exit(0 if fcntl.flock(f.fileno(), fcntl.LOCK_EX|fcntl.LOCK_NB) is None else 1)")
+            r = subprocess.run([sys.executable, "-c", code, os.path.join(core.job_dir(jid), core.STATE_LOCK)],
+                               check=False, capture_output=True)
+            assert r.returncode != 0              # другой процесс не может взять блокировку
+        r = subprocess.run([sys.executable, "-c", code, os.path.join(core.job_dir(jid), core.STATE_LOCK)], check=False)
         assert r.returncode == 0                      # после выхода — свободна
     finally:
         core.update_job(jid, status="failed")
@@ -188,8 +186,9 @@ def test_consecutive_timeouts_stop_ai_pass(monkeypatch):
 
 
 def test_health_is_async():
-    from app import main
     import inspect
+
+    from app import main
     route = next(r for r in main.app.routes if getattr(r, "path", "") == "/api/health")
     assert inspect.iscoroutinefunction(route.endpoint)
 
@@ -270,6 +269,7 @@ def test_worker_sigterm_exits_75_and_kills_group(client, tmp_path):
 def test_backup_survives_files_changing(tmp_path):
     """Файлы заданий появляются, исчезают и переписываются во время архивации — копия все равно создается."""
     import tarfile
+
     from app import backup
     churn = os.path.join(core.JOBS, "99999")
     os.makedirs(churn, exist_ok=True)
@@ -324,7 +324,9 @@ def test_private_umask_nested_threads():
 
 def test_products_parse_streams_and_limits(monkeypatch):
     import io
+
     import openpyxl
+
     from app.pipeline import products
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -380,6 +382,7 @@ def test_backup_tree_does_not_touch_live_database(tmp_path):
     """Архивация папки данных не открывает файлы базы: закрытие любого дескриптора файла снимает POSIX-блокировки
     SQLite всего процесса — запись веб-сервера потерялась бы."""
     import tarfile
+
     from app import backup
     data = tmp_path / "data"
     (data / "jobs" / "1").mkdir(parents=True)
@@ -400,7 +403,7 @@ def test_backup_tree_does_not_touch_live_database(tmp_path):
         return None if ti.name.endswith(("korrektor.db", "korrektor.db-wal", "korrektor.db-shm")) else ti
     with tarfile.open(str(tmp_path / "x.tgz"), "w:gz") as tar:
         backup._add_tree(tar, str(data), "data", flt)
-    r = subprocess.run([sys.executable, "-c", other, db], capture_output=True, text=True).stdout.strip()
+    r = subprocess.run([sys.executable, "-c", other, db], check=False, capture_output=True, text=True).stdout.strip()
     assert r == "locked"                                  # блокировка веб-сервера на месте
     w.execute("COMMIT")
     assert sqlite3.connect(db).execute("SELECT x FROM t").fetchall() == [("web",)]
@@ -410,7 +413,9 @@ def test_docx_review_merged_cells(tmp_path):
     """Объединенная ячейка — один абзац в нескольких местах списка: правки ложатся на нужный текст."""
     import re
     import zipfile
+
     from docx import Document
+
     from app.pipeline import docx_review
     src = str(tmp_path / "m.docx")
     d = Document()

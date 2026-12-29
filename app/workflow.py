@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Согласование документа: автор → корректор → руководитель.
 
 Этапы (jobs.wf_state):
@@ -15,7 +14,7 @@
 import datetime as dt
 import threading
 
-from . import core, users
+from . import core, reports, users
 
 STATES = {"": "ожидает разбора", "review": "на разборе", "returned": "возвращен автору",
           "approved": "согласован корректором", "signed": "утвержден"}
@@ -37,7 +36,7 @@ LABELS = {"take": "Взять в работу", "return": "Вернуть авт
 def init():
     with core.db() as c:
         cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)")}
-        for col, ddl in (("wf_state", "TEXT DEFAULT ''"), ("wf_by", "TEXT DEFAULT ''"), ("wf_since", "TEXT DEFAULT ''")):
+        for col, ddl in (("wf_digest", "TEXT DEFAULT ''"), ("wf_state", "TEXT DEFAULT ''"), ("wf_by", "TEXT DEFAULT ''"), ("wf_since", "TEXT DEFAULT ''")):
             if col not in cols:
                 c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
         c.execute("""CREATE TABLE IF NOT EXISTS job_events(
@@ -120,20 +119,30 @@ def _self_check(user, job, act):
 
 def blockers(job, st=None):
     """Почему документ нельзя согласовать (настройки «Согласовывать только…»)."""
-    from . import analytics
+    state = core.load_state(job["id"])
+    if not state or not isinstance(state.get("findings"), list):
+        return ["состояние документа недоступно"]
+    coverage = state.get("coverage") or {}
+    if coverage.get("checked_pages") == 0 and coverage.get("unread_pages"):
+        return ["не удалось прочитать ни одной страницы"]
     st = st or core.load_settings()
     out = []
     if st.get("workflow_require_verified", True) and not job.get("verify_ok"):
         out.append("отчет не прошел машинную проверку оформления (25 требований)")
     if st.get("workflow_require_reviewed", True):
-        s = analytics.job_stats(job) or {"findings": []}
-        n = sum(1 for f in s["findings"] if f["status"] == "new" and not f.get("auto"))
+        n = sum(1 for f in state["findings"] if f.get("status") not in ("accepted", "rejected") and not f.get("auto"))
         if n:
             out.append(f"есть замечания без отметки ✓ или ✕: {n}")
     return out
 
 
-def act(request, jid, action, comment=""):
+def act(request, jid, action, comment="", generation=None, revision=None):
+    with core.state_lock(jid):
+        reports.check(core.get_job(jid), generation, revision, edit=False)
+        return _act(request, jid, action, comment)
+
+
+def _act(request, jid, action, comment):
     """Выполняет переход. → новый этап. ValueError — переход недопустим."""
     st = core.load_settings()
     user = getattr(request.state, "user", None) if request is not None else None
@@ -142,26 +151,38 @@ def act(request, jid, action, comment=""):
         raise ValueError("неизвестное действие")
     if action not in allowed(user, job, st):
         raise ValueError("это действие сейчас недоступно (этап документа или ваша роль)")
-    src, dst, _, need_comment, label = ACTIONS[action]
+    _, dst, _, need_comment, label = ACTIONS[action]
     comment = (comment or "").strip()[:2000]
     if need_comment and not comment and (action != "return" or st.get("workflow_return_comment", True)):
         raise ValueError("напишите комментарий: что нужно исправить или почему документ открыт заново")
-    if action == "approve":
+    digest = ""
+    if action in ("approve", "sign"):
+        state = core.load_state(jid)
+        if not state or not isinstance(state.get("findings"), list):
+            raise ValueError("состояние документа недоступно")
+        if action == "sign":
+            reports.validate_approval(job, state)
+            digest = job["wf_digest"]
+        else:
+            # Сборка при согласовании также обновляет отчеты, созданные до введения версий.
+            reports.mark_dirty(job)
+            reports.rebuild(job, state)
+            job = core.get_job(jid)
+            digest = reports.fingerprint(job, state)
         b = blockers(job, st)
         if b:
             raise ValueError("согласовать пока нельзя: " + "; ".join(b))
     if action == "approve" and not st.get("workflow_sign_required", True):
         dst = "signed"                                 # утверждение руководителем выключено — согласование финальное
     now = dt.datetime.now().isoformat(timespec="seconds")
-    with core._lock:
-        with core.db() as c:
-            cur = c.execute("SELECT wf_state FROM jobs WHERE id=?", (jid,)).fetchone()
-            if (cur[0] or "") != (job.get("wf_state") or ""):
-                raise ValueError("этап документа уже изменил другой сотрудник — обновите страницу")
-            c.execute("UPDATE jobs SET wf_state=?, wf_by=?, wf_since=? WHERE id=?",
-                      (dst, (user or {}).get("login", ""), now, jid))
-            c.execute("INSERT INTO job_events(job, ts, user, action, state_from, state_to, comment) VALUES(?,?,?,?,?,?,?)",
-                      (jid, now, (user or {}).get("login", ""), action, job.get("wf_state") or "", dst, comment))
+    with core._lock, core.db() as c:
+        cur = c.execute("SELECT wf_state FROM jobs WHERE id=? AND status='done'", (jid,)).fetchone()
+        if not cur or (cur[0] or "") != (job.get("wf_state") or ""):
+            raise ValueError("этап документа уже изменил другой сотрудник — обновите страницу")
+        c.execute("UPDATE jobs SET wf_state=?, wf_by=?, wf_since=?, wf_digest=? WHERE id=?",
+                  (dst, (user or {}).get("login", ""), now, digest, jid))
+        c.execute("INSERT INTO job_events(job, ts, user, action, state_from, state_to, comment) VALUES(?,?,?,?,?,?,?)",
+                  (jid, now, (user or {}).get("login", ""), action, job.get("wf_state") or "", dst, comment))
     users.audit(request, "workflow", jid, {"action": label, "to": STATES[dst], "comment": comment[:300]})
     job_now = core.get_job(jid)
 
@@ -223,7 +244,7 @@ def reset(request, jid, reason):
     user = getattr(request.state, "user", None) if request is not None else None
     now = dt.datetime.now().isoformat(timespec="seconds")
     with core.db() as c:
-        c.execute("UPDATE jobs SET wf_state='', wf_by=?, wf_since=? WHERE id=?", ((user or {}).get("login", ""), now, jid))
+        c.execute("UPDATE jobs SET wf_state='', wf_digest='', wf_by=?, wf_since=? WHERE id=?", ((user or {}).get("login", ""), now, jid))
         c.execute("INSERT INTO job_events(job, ts, user, action, state_from, state_to, comment) VALUES(?,?,?,?,?,?,?)",
                   (jid, now, (user or {}).get("login", ""), "reset", job.get("wf_state") or "", "", reason))
 
@@ -236,14 +257,14 @@ def managers_emails(job):
     return same or [u["email"] for u in mans]
 
 
-def summary(scope=None, st=None):
+def summary(scope=None, st=None, department=""):
     """Счетчики по этапам для «Контроля» (только готовые задания, видимые пользователю)."""
     st = st or core.load_settings()
     cnt = {k: 0 for k in STATES}
     late = 0
     rows = []
     for j in core.list_jobs(100000, owner=scope):
-        if j["status"] != "done":
+        if j["status"] != "done" or (department and j.get("department") != department):
             continue
         s = j.get("wf_state") or ""
         cnt[s] = cnt.get(s, 0) + 1

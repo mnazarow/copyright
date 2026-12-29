@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """«Контроль разбора»: какие отчеты ждут решения корректора, сколько дней и кто отвечает; задачи в Битрикс24.
 
 Данные берутся из сводок заданий (stats.json), поэтому страница открывается быстро и на тысячах документов.
@@ -32,7 +31,8 @@ def overview(scope=None, department="", st=None):
     now = dt.datetime.now()
     warn = int(st.get("remind_days") or 3)
     try:
-        reminded = json.load(open(notify.REMIND_FILE, encoding="utf-8"))
+        with open(notify.REMIND_FILE, encoding="utf-8") as stream:
+            reminded = json.load(stream)
     except (OSError, ValueError):
         reminded = {}
     corr = correctors_by_dept()
@@ -51,7 +51,8 @@ def overview(scope=None, department="", st=None):
             continue
         age = _age_days(j.get("finished") or j.get("created"), now)
         dept = j.get("department") or ""
-        rows.append({"id": j["id"], "name": j["name"], "author": j.get("author") or "", "owner": j.get("owner") or "",
+        rows.append({"id": j["id"], "generation": core.edit_generation(j),
+                     "name": j["name"], "author": j.get("author") or "", "owner": j.get("owner") or "",
                      "department": dept, "doc_type": j.get("doc_type") or "", "new": new, "total": len(fs),
                      "done_share": round(100 * (len(fs) - new) / len(fs)) if fs else 0,
                      "age": round(age, 1) if age is not None else None, "overdue": age is not None and age >= warn,
@@ -123,7 +124,8 @@ def bitrix_task(st, jid, reason):
 
 def bitrix_task_of(jid):
     try:
-        return json.load(open(os.path.join(core.job_dir(jid), "bitrix.json"), encoding="utf-8"))
+        with open(os.path.join(core.job_dir(jid), "bitrix.json"), encoding="utf-8") as stream:
+            return json.load(stream)
     except (OSError, ValueError):
         return None
 

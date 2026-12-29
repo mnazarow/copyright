@@ -405,7 +405,7 @@ async function initAnalytics() {
   t.addEventListener('input', () => { clearTimeout(tm); tm = setTimeout(() => { EX.text = t.value; EX.offset = 0; loadExplorer(); }, 350); });
   $('#ex-prev').onclick = () => { EX.offset = Math.max(0, EX.offset - EX.limit); loadExplorer(); };
   $('#ex-next').onclick = () => { EX.offset += EX.limit; loadExplorer(); };
-  $('#ex-all').onchange = e => { $$('#ex-table tbody input').forEach(c => { c.checked = e.target.checked; }); bulkState(); };
+  $('#ex-all').onchange = e => { $$('#ex-table tbody input').forEach(c => { if (!c.disabled) c.checked = e.target.checked; }); bulkState(); };
   $('#ex-table').addEventListener('change', bulkState);
   $$('[data-bulk]').forEach(b => b.onclick = () => bulk(b.dataset.bulk));
   $$('[data-ex]').forEach(b => b.onclick = () => {
@@ -667,7 +667,7 @@ async function loadExplorer() {
   catch (e) { return; }
   EX.rows = d.rows;
   const tb = $('#ex-table tbody');
-  tb.innerHTML = d.rows.map((r, i) => `<tr class="${r.status}"><td><input type="checkbox" data-i="${i}"></td>`
+  tb.innerHTML = d.rows.map((r, i) => `<tr class="${r.status}"><td><input type="checkbox" data-i="${i}" ${r.locked ? 'disabled' : ''}></td>`
     + `<td><a href="/job/${r.job}">${esc(short(r.name, 34))}</a><div class="muted small">${r.created}</div></td>`
     + `<td><a href="/job/${r.job}/page/${r.page}.png" target="_blank">${r.page}</a></td>`
     + `<td class="nowrap"><span class="dot" style="background:${TYPE_COLOR[r.type] || OTHER}"></span>${esc(r.type)}</td>`
@@ -690,7 +690,10 @@ function bulkState() {
 }
 
 async function bulk(status) {
-  const items = $$('#ex-table tbody input:checked').map(c => ({job: EX.rows[c.dataset.i].job, id: EX.rows[c.dataset.i].id}));
+  const items = $$('#ex-table tbody input:checked').map(c => {
+    const {job, id, generation, revision} = EX.rows[c.dataset.i];
+    return {job, id, generation, revision};
+  });
   if (!items.length) return;
   if (!confirm(`Отметить выбранные замечания (${items.length}) как «${STATUS[status].l}» и пересобрать отчеты затронутых документов?`)) return;
   loadingState(true);

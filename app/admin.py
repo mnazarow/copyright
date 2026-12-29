@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Страницы администратора: пользователи и роли, журнал действий; личный кабинет (смена пароля)."""
 import csv
 import io
@@ -8,7 +7,7 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from . import core, notify, users
+from . import core, notify, reports, users
 from .pipeline.exports import safe
 
 router = APIRouter()
@@ -127,6 +126,7 @@ def account_page(request: Request, saved: int = 0, error: str = ""):
 @router.get("/account/2fa", response_class=HTMLResponse)
 def account_2fa_page(request: Request, error: str = "", required: str = ""):
     import time
+
     from . import oidc, totp
     u = me(request)
     if u.get("source") not in ("local", "ldap", "env") or totp.enabled(u["login"]):
@@ -172,7 +172,7 @@ def account_2fa_disable(request: Request, code: str = Form("")):
     if totp.required(u, core.load_settings()):
         return RedirectResponse("/account?error=Двухфакторный вход для вашей роли обязателен — отключить его нельзя",
                                 status_code=303)
-    from .main import _take_attempt, _attempt_ok
+    from .main import _attempt_ok, _take_attempt
     key = "2fa-off|" + u.get("login", "").lower()
     if not _take_attempt([(key, 5)]):
         return RedirectResponse("/account?error=Слишком много неверных кодов — повторите через 5 минут", status_code=303)
@@ -200,7 +200,7 @@ def account_password(request: Request, old: str = Form(""), new: str = Form(""),
         return RedirectResponse("/account?error=Пароль этой учетной записи меняется не здесь "
                                 "(администратор — командой sudo korrektor passwd, LDAP — в домене)", status_code=303)
     full = users.get(u["login"])
-    from .main import _take_attempt, _attempt_ok
+    from .main import _attempt_ok, _take_attempt
     key = "pw-change|" + u["login"].lower()
     if not _take_attempt([(key, 5)]):
         return RedirectResponse("/account?error=Слишком много неверных попыток — повторите через 5 минут", status_code=303)
@@ -289,23 +289,21 @@ async def mgmt_report_now(request: Request):
 # ------------------------------------------------------------------ контроль разбора и Битрикс24
 @router.get("/control", response_class=HTMLResponse)
 def control_page(request: Request, department: str = ""):
-    from . import control
-    from . import workflow
+    from . import control, workflow
     scope = users.own_only(me(request))
     data = control.overview(scope, department)
     st = core.load_settings()
-    wf = workflow.summary(scope, st) if workflow.enabled(st) else None
-    if wf and department:
-        wf["rows"] = [r for r in wf["rows"] if r["department"] == department]
+    wf = workflow.summary(scope, st, department) if workflow.enabled(st) else None
     return _tpl.TemplateResponse(request, "control.html", _ctx(request, "control", data=data, department=department,
                                                                bitrix=bool(st.get("bitrix_webhook")), wf=wf))
 
 
 @router.post("/control/remind/{jid}")
-async def control_remind(request: Request, jid: int):
+async def control_remind(request: Request, jid: int, generation: int | None = None):
     u = me(request)
     if not users.can(u, "review") or not users.job_visible(u, jid):
         raise HTTPException(403, "Напоминать может корректор (по документам, которые ему видны)")
+    reports.check(core.get_job(jid), generation, edit=False)
     st = core.load_settings()
     r = await run_in_threadpool(notify.send_reminders, st, True, jid)
     users.audit(request, "remind", jid, r)
@@ -315,10 +313,11 @@ async def control_remind(request: Request, jid: int):
 
 
 @router.post("/job/{jid}/bitrix")
-async def job_bitrix(request: Request, jid: int):
+async def job_bitrix(request: Request, jid: int, generation: int | None = None):
     from . import control
     if not users.can(me(request), "review"):
         raise HTTPException(403, "Задачу ставит корректор или администратор")
+    reports.check(core.get_job(jid), generation, edit=False)
     try:
         tid = await run_in_threadpool(control.bitrix_task, core.load_settings(), jid,
                                       "Корректор просит разобрать замечания и исправить документ.")
@@ -382,6 +381,7 @@ async def products_sync_now(request: Request):
 @router.post("/settings/products/delete")
 def products_delete(request: Request):
     import os
+
     from .pipeline import products
     if os.path.exists(products.PATH()):
         os.remove(products.PATH())
@@ -615,6 +615,7 @@ async def backup_now(request: Request):
 @router.get("/settings/backups/{name}")
 def backup_download(request: Request, name: str):
     from fastapi.responses import FileResponse
+
     from . import backup
     path = backup.path_of(name)
     if not path:
@@ -663,6 +664,7 @@ async def backup_restore(request: Request, name: str, confirm: str = Form("")):
 async def backup_upload(request: Request):
     """Загрузка архива копии с компьютера (перенос на новый сервер). После загрузки — проверка целостности."""
     import os
+
     from . import backup
     form = await request.form()
     f = form.get("file")

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Сверка с справочником продукции (выгрузка из 1С, ERP или PIM в CSV / XLSX).
 
 Справочник: первая колонка — артикул, далее — наименование и характеристики. Единица измерения берется из
@@ -19,6 +18,9 @@ import threading
 import time
 from collections import Counter, defaultdict
 
+from .numbers import NUM_RU, matched_number
+from .numbers import number as num
+
 MAX_ROWS = 300_000                     # строк справочника: больше — не выгрузка каталога, а ошибка (или «zip-бомба»)
 MAX_COLS = 200
 
@@ -37,15 +39,7 @@ def norm(a):
 
 
 def norm_unit(u):
-    return (u or "").replace("³", "3").replace("²", "2").replace(" ", "").replace(" ", "").lower()
-
-
-def num(v):
-    s = str(v or "").strip().replace(" ", "").replace(" ", "").replace(",", ".")
-    try:
-        return float(s)
-    except ValueError:
-        return None
+    return re.sub(r"\s+", "", u or "").replace("³", "3").replace("²", "2").lower().replace("°с", "°c")
 
 
 def _xlsx_rows(data):
@@ -193,7 +187,21 @@ def _fmt(v):
 
 def _cell_num(w):
     w = w.strip().strip(";:")
-    return num(w) if re.fullmatch(r"\d+(?:[.,]\d+)?", w) else None
+    return num(w) if re.fullmatch(NUM_RU, w) else None
+
+
+def _join_groups(words):
+    """PyMuPDF отделяет разряды и знаки как слова. Не склеиваем соседние столбцы."""
+    out = []
+    for left, right, text in words:
+        if out and 0 <= left - out[-1][1] <= 5:
+            start, _, prev = out[-1]
+            joined = prev + " " + text
+            if re.fullmatch(NUM_RU, joined):
+                out[-1] = (start, right, joined)
+                continue
+        out.append((left, right, text))
+    return out
 
 
 def _page_rows(page, tol=3.0):
@@ -206,7 +214,7 @@ def _page_rows(page, tol=3.0):
         else:
             rows.append([yc, [(x0, x1, w)]])
     for r in rows:
-        r[1].sort()
+        r[1] = _join_groups(sorted(r[1]))
     return rows
 
 
@@ -281,14 +289,14 @@ def check_tables(pdf_path, ref, st):
                 if len(arts) >= 2:
                     art_cols, last_y = arts, y
                     xs = sorted(x for _, x in arts)
-                    agap = min((b - a for a, b in zip(xs, xs[1:])), default=60) / 2
+                    agap = min((xs[i] - xs[i - 1] for i in range(1, len(xs))), default=60) / 2
                     cols = None
                     continue
                 hc = _param_cols(words, units.keys(), units)
                 if len(hc) >= 2 or (hc and re.search(r"(?i)артикул|модель|обозначение|тип", text)):
                     cols, art_cols, last_y = hc, None, y  # вид 1: шапка «строка — изделие»
                     xs = sorted(cols.values())
-                    gap = min((b - a for a, b in zip(xs, xs[1:])), default=80) / 2
+                    gap = min((xs[i] - xs[i - 1] for i in range(1, len(xs))), default=80) / 2
                     continue
                 if art_cols and len(hc) == 1 and words and (words[0][0] < min(x for _, x in art_cols)):
                     name = next(iter(hc))              # строка характеристики под шапкой с артикулами
@@ -320,8 +328,10 @@ def check(dump, ref, st, pdf_path=None):
     unit_re = {}
     unit_count = Counter(norm_unit(u) for u in (ref.get("units") or {}).values())
     for name, unit in (ref.get("units") or {}).items():
-        u = r"\s?".join(re.escape(ch) for ch in norm_unit(unit))
-        unit_re[name] = re.compile(r"(?<![\w.,])(\d+(?:[.,]\d+)?)\s*" + u + r"(?![\w])", re.I)
+        normalized = norm_unit(unit)
+        u = r"\s?".join("[cс]" if ch == "c" and normalized.startswith("°") else re.escape(ch)
+                        for ch in normalized)
+        unit_re[name] = re.compile(rf"(?<![\w.,])({NUM_RU})\s*" + u + r"(?![\w])", re.IGNORECASE)
     for page, row in _rows(dump):
         known = []
         for m in TOKEN.finditer(row):
@@ -358,13 +368,13 @@ def check(dump, ref, st, pdf_path=None):
                 continue
             if unit_count[norm_unit(p["unit"])] > 1 and name.lower() not in low:
                 continue                               # «Высота, мм» и «Ширина, мм»: без названия в строке не различить
-            vals = [num(v) for v in rx.findall(low)]
+            vals = [matched_number(m) for m in rx.finditer(low)]
             vals = [v for v in vals if v is not None]
             if not vals or any(abs(v - p["value"]) <= max(abs(p["value"]) * tol, 1e-9) for v in vals):
                 continue
             issues.append({"kind": "param", "page": page, "article": it["article"], "suggest": f"{p['raw']} {p['unit']}",
                            "text": row[:200], "title": f"Расхождение со справочником: {name}",
-                           "detail": f"{it['article']}: в документе {str(round(vals[0], 6)).rstrip('0').rstrip('.').replace('.', ',')} {p['unit']}, в справочнике {p['raw']} {p['unit']}"})
+                           "detail": f"{it['article']}: в документе {_fmt(vals[0])} {p['unit']}, в справочнике {p['raw']} {p['unit']}"})
         if len(issues) >= 500:
             break
     if pdf_path:
@@ -399,6 +409,7 @@ def sync_status():
 def sync(st, max_bytes=50 * 1024 * 1024):
     """Скачивает справочник по адресу из настроек и загружает его. → итог словарем (ошибка — в "error")."""
     import datetime as dt
+
     import httpx
     url = (st.get("products_sync_url") or "").strip()
     res = {"time": dt.datetime.now().isoformat(timespec="seconds"), "url": url}
@@ -456,6 +467,6 @@ def sync_loop(load_settings, log):
                 r = sync(st)
                 if not r.get("ok"):
                     log.warning("автообновление справочника: %s", r.get("error"))
-        except Exception:  # noqa
+        except Exception:
             log.exception("автообновление справочника")
         time.sleep(900)

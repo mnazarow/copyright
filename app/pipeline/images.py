@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Изображения: одинаковые картинки у разных изделий.
 
 В каталогах частая ошибка — фото или чертеж одного изделия, по недосмотру поставленный и к другому. Для каждого
@@ -8,6 +7,7 @@
 Логотипы и значки (одна картинка больше чем в N местах), фон во всю страницу и мелкие пиктограммы не учитываются.
 """
 import re
+
 import pymupdf
 
 MIN_SIDE = 40          # пт: меньше — пиктограмма
@@ -111,7 +111,10 @@ def check(pdf_path, st, articles=None):
             if j in used:
                 continue
             b = occ[j]
-            if bin(a["hash"] ^ b["hash"]).count("1") <= thr:
+            delta = a["hash"] ^ b["hash"]
+            # В Python 3.9 ещё нет int.bit_count().
+            distance = delta.bit_count() if hasattr(int, "bit_count") else format(delta, "b").count("1")
+            if distance <= thr:
                 g.append(b)
                 used.add(j)
         if len(g) > 1:

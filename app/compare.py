@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Сравнение двух версий документа: какие замечания исправлены, какие остались, какие появились.
 
 Замечание старой версии считается:
@@ -41,6 +40,9 @@ def still_there(f, raw, normed, flat=None):
     nb = norm(bad).lower()
     exact = (f.get("rule") in SPACE_RULES or f.get("rule") in ("latin", "mixed", "brand", "quotes")
              or (good not in ("", "—") and nb == norm(good).lower()))
+    if f.get("rule") == "dspace":
+        # Две буквы вокруг двойного пробела встречаются и в других словах.
+        return (f.get("src") or bad) in raw and bool(bad)
     if exact:
         flat = flat if flat is not None else re.sub(r"[ \t]+", " ", raw)
         return len(bad.strip()) >= 2 and (bad in raw or re.sub(r"[ \t]+", " ", bad) in flat)
@@ -120,7 +122,7 @@ def _compare(a, b, ja, jb):
     for i in range(max(len(ta), len(tb))):
         x = ta[i] if i < len(ta) else ""
         y = tb[i] if i < len(tb) else ""
-        if norm(x) != norm(y):
+        if x != y:
             r = similarity(x, y)
             changed.append({"page": i + 1, "similarity": round(100 * r)})
     da = round(10.0 * len(fa) / max(1, sa.get("pages") or 1), 2)
@@ -188,12 +190,11 @@ def page_diff_png(a, b, page, side, dpi=110):
     if not (os.path.exists(pa) and os.path.exists(pb)):
         return None
     from .pipeline.common import pdf_lock
-    with pdf_lock():                                 # PyMuPDF — по одному потоку (см. PDF_LOCK)
-        with pymupdf.open(pa) as da, pymupdf.open(pb) as db:
-            if page < 1 or (side == "a" and page > da.page_count) or (side == "b" and page > db.page_count):
-                return None
-            wa = da[page - 1].get_text("words") if page <= da.page_count else []
-            wb = db[page - 1].get_text("words") if page <= db.page_count else []
+    with pdf_lock(), pymupdf.open(pa) as da, pymupdf.open(pb) as db:
+        if page < 1 or (side == "a" and page > da.page_count) or (side == "b" and page > db.page_count):
+            return None
+        wa = da[page - 1].get_text("words") if page <= da.page_count else []
+        wb = db[page - 1].get_text("words") if page <= db.page_count else []
     ta, tb = [w[4] for w in wa], [w[4] for w in wb]
     sm = difflib.SequenceMatcher(None, ta, tb, autojunk=False)       # сравнение — без блокировки PDF
     removed, added = [], []

@@ -1,43 +1,55 @@
-# -*- coding: utf-8 -*-
 """Веб-сервис «Корректор»: загрузка PDF, отчет о корректорской вычитке, настройки, документация."""
+import asyncio
 import collections
 import contextlib
 import datetime as dt
+import hashlib
+import hmac
+import http
 import io
 import json
 import os
 import re
-import asyncio
-import hmac
-from html import escape as html_escape
 import secrets
+import tempfile
 import threading
 import time
 import zipfile
 import zlib
+from html import escape as html_escape
+from typing import Annotated
 from urllib.parse import quote, urlsplit
 
-import http
 import markdown
-from markdown.extensions.toc import slugify_unicode
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
-from starlette.exceptions import HTTPException as StarletteHTTPException
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from markdown.extensions.toc import slugify_unicode
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import admin, analytics, oidc, totp, users, workflow
+from . import admin, analytics, core, oidc, reports, totp, users, workflow
 from . import batch as batchmod
-from . import core
 from .pipeline import office, run
 from .pipeline.common import AUTHOR, TYPES, yo
-from .settings_schema import DEFAULTS, GROUPS, PROFILES, S, SCHEMA, profile_overrides
+from .settings_schema import DEFAULTS, GROUPS, PROFILES, SCHEMA, S, profile_overrides
+
 
 @contextlib.asynccontextmanager
 async def lifespan(_app):
+    if core.load_settings().get("auth_required", True) is not False and not core.ADMIN_PASSWORD.strip():
+        raise RuntimeError("Задайте KORREKTOR_ADMIN_PASSWORD для запуска с обязательным входом")
     core.start_workers()
     yield
 
@@ -74,7 +86,7 @@ def prompt_label():
     except (OSError, IndexError):
         return "мастер-промпт"
     if _prompt_label["key"] != key:
-        m = re.search(r"\bv\s?(\d+(?:\.\d+)+)", info.get("title") or "", flags=re.I)
+        m = re.search(r"\bv\s?(\d+(?:\.\d+)+)", info.get("title") or "", flags=re.IGNORECASE)
         label = f"мастер-промпт v{m.group(1)}" if m else "мастер-промпт"
         if info.get("custom"):
             label += " (свой)"
@@ -195,8 +207,10 @@ SETUP_2FA_OK = ("/account", "/logout", "/static", "/login")      # пока об
 def authed(request: Request):
     """→ (пользователь, способ): способ 'cookie' — браузер, 'token' — токен REST API (только /api/…), 'open' — вход отключен."""
     st = core.load_settings()
-    if not st.get("auth_required", True) or not core.ADMIN_PASSWORD:
+    if st.get("auth_required") is False:
         return users.get(users.BUILTIN), "open"
+    if not core.ADMIN_PASSWORD.strip():
+        return None, None
     tok = core.check_token(request.cookies.get("korrektor", ""))
     if tok:
         u = users.get(tok[0])
@@ -278,10 +292,31 @@ async def guard(request: Request, call_next):
     return await call_next(request)
 
 
+class _DataAccess:
+    """Отслеживаем запрос до конца ответа, в том числе скачивание с ленивой пересборкой."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        if (scope["type"] != "http" or path == "/api/health" or path.startswith("/static/") or
+                (scope["method"] == "POST" and re.fullmatch(r"/settings/backups/[^/]+/restore", path))):
+            return await self.app(scope, receive, send)
+        with core.service_activity() as admitted:
+            if not admitted:
+                response = JSONResponse({"error": "Идет восстановление из копии. Обновите страницу позже."},
+                                        status_code=503)
+                return await response(scope, receive, send)
+            return await self.app(scope, receive, send)
+
+
+app.add_middleware(_DataAccess)
+
+
 def safe_next(nxt):
     """Только относительный адрес внутри сервиса (защита от открытого перенаправления)."""
     nxt = (nxt or "/").strip()
-    if not nxt.startswith("/") or nxt.startswith("//") or nxt.startswith("/\\") or any(ord(ch) < 32 or ch == "\x7f" for ch in nxt):
+    if not nxt.startswith("/") or nxt.startswith(("//", "/\\")) or any(ord(ch) < 32 or ch == "\x7f" for ch in nxt):
         return "/"
     return nxt
 
@@ -539,7 +574,7 @@ def ctx(request, page, **kw):
     user = getattr(request.state, "user", None)
     kw.update(request=request, page=page, st=st, user=user, ROLES=users.ROLES,
               can=lambda a: users.can(user, a),
-              auth_on=bool(core.ADMIN_PASSWORD) and st.get("auth_required", True),
+              auth_on=st.get("auth_required") is not False,
               ai_on=st.get("ai_provider") not in (None, "", "none"))
     return kw
 
@@ -559,7 +594,7 @@ def index(request: Request):
 
 
 @app.post("/upload")
-async def upload(request: Request, files: list[UploadFile] = File(...), profile: str = Form(""),
+async def upload(request: Request, files: Annotated[list[UploadFile], File()], profile: str = Form(""),
                  mode: str = Form(""), note: str = Form(""), author: str = Form(""), department: str = Form(""),
                  doc_type: str = Form("")):
     jobs = await _create_jobs(request, files, profile, mode, note, author, department, doc_type)
@@ -642,12 +677,22 @@ def _store_upload(bid, name, data, over, limit, meta=None, office_ok=True, budge
         if budget["bytes"] < 0 or budget["jobs"] < 0:
             raise HTTPException(413, f"За одну загрузку — не больше {limit * 3 // 2**20} МБ после распаковки и "
                                      "не больше 200 документов")
-        stem = re.sub(r"\.(pdf|docx?|odt|rtf)$", "", fname, flags=re.I)
-        jid = core.create_job(bid, stem, fname, len(blob), over, **meta)
+        stem = re.sub(r"\.(pdf|docx?|odt|rtf)$", "", fname, flags=re.IGNORECASE)
+        source_name = "source." + ext
+        jid = core.create_job(bid, stem, fname, len(blob), over, source_name=source_name,
+                              source_sha256=hashlib.sha256(blob).hexdigest(), **meta)
         d = core.job_dir(jid)
-        os.makedirs(d, exist_ok=True)
+        try:
+            os.makedirs(d, exist_ok=False)
+        except OSError as exc:
+            # Чужой каталог нельзя включать в откат этой загрузки.
+            with core.db() as c:
+                c.execute("DELETE FROM jobs WHERE id=? AND status='uploading'", (jid,))
+            if isinstance(exc, FileExistsError):
+                raise HTTPException(409, "Каталог задания уже существует. Проверьте хранилище") from exc
+            raise
         ids.append(jid)
-        with open(os.path.join(d, "source." + ext), "wb") as fh:
+        with open(os.path.join(d, source_name), "xb") as fh:
             fh.write(blob)
         # в очередь задание ставится, когда принят весь запрос (_create_jobs): откат не заденет начатую проверку
 
@@ -657,7 +702,10 @@ def _store_upload(bid, name, data, over, limit, meta=None, office_ok=True, budge
         elif office_ok and office.is_office(fname, blob):
             add(fname, blob, os.path.splitext(fname.lower())[1][1:])
 
-    if name.lower().endswith(".zip"):
+    def unpack():
+        if not name.lower().endswith(".zip"):
+            take(name, data)
+            return
         try:
             z = zipfile.ZipFile(io.BytesIO(data))
         except zipfile.BadZipFile:
@@ -674,8 +722,13 @@ def _store_upload(bid, name, data, over, limit, meta=None, office_ok=True, budge
                 except (zipfile.BadZipFile, zlib.error, RuntimeError):
                     raise HTTPException(400, f"Архив {name} поврежден или зашифрован ({zi.filename})")
                 take(os.path.basename(zi.filename), blob)
-    else:
-        take(name, data)
+    try:
+        unpack()
+    except BaseException:
+        if created is None:
+            for jid in ids:
+                core.delete_job(jid)
+        raise
     return ids[start:] if created is None else []
 
 
@@ -697,7 +750,7 @@ def job_page(request: Request, jid: int, wf_error: str = ""):
     job = core.get_job(jid)
     if not job:
         raise HTTPException(404)
-    state = core.load_state(jid)
+    state = core.load_state(jid) if job["status"] == "done" else None
     lg = read_log(jid, -1)                             # хвост журнала; дальше страница дочитывает новые строки сама
     bsize = len(core.list_jobs(batch=job["batch"])) if job.get("batch") else 1
     wf = None
@@ -712,6 +765,7 @@ def job_page(request: Request, jid: int, wf_error: str = ""):
     if state and state.get("ai"):
         from .pipeline import llm
         ai_gap = llm.not_checked(state["ai"])
+    job["generation"] = core.edit_generation(job)
     return tpl.TemplateResponse(request, "job.html", ctx(request, "jobs", job=job, state=state, log=lg["text"],
                                                          log_offset=lg["offset"], log_cut=lg["truncated"], bsize=bsize,
                                                          wf=wf, ai_gap=ai_gap, can_stop=_may_manage(request, job)))
@@ -780,12 +834,19 @@ def job_log_file(jid: int):
     return FileResponse(p, media_type="text/plain; charset=utf-8", filename=f"journal_{jid}.txt")
 
 
-def _cancel(request, jid):
+def _check_action(job, generation):
+    # Старые клиенты могли не передавать номер проверки. После восстановления он обязателен.
+    if (generation is not None or job.get("restore_base")) and generation != core.edit_generation(job):
+        raise HTTPException(409, "После открытия страницы проверка изменилась. Обновите страницу")
+
+
+def _cancel(request, jid, generation):
     job = core.get_job(jid)
     if not job:
         raise HTTPException(404, "Задание не найдено")
     if not _may_manage(request, job):
         raise HTTPException(403, "Остановить задание может корректор, администратор или тот, кто его загрузил")
+    _check_action(job, generation)
     res = core.cancel_job(jid)
     if res:
         users.audit(request, "job_cancel", jid, job["name"] + (" (из очереди)" if res == "stopped" else ""))
@@ -793,24 +854,25 @@ def _cancel(request, jid):
 
 
 @app.post("/job/{jid}/cancel")
-def job_cancel(request: Request, jid: int):
-    _cancel(request, jid)
+def job_cancel(request: Request, jid: int, generation: int | None = Form(None)):
+    _cancel(request, jid, generation)
     return RedirectResponse(f"/job/{jid}", status_code=303)
 
 
 @app.post("/api/jobs/{jid}/cancel")
-def api_job_cancel(request: Request, jid: int):
+def api_job_cancel(request: Request, jid: int, generation: int | None = None):
     """Остановка задания: {"ok": true, "result": "stopped" (снято из очереди) | "stopping" (останавливается)}."""
-    res = _cancel(request, jid)
+    res = _cancel(request, jid, generation)
     if not res:
         return JSONResponse({"ok": False, "error": "задание уже завершено"}, status_code=409)
     return {"ok": True, "result": res}
 
 
 @app.post("/job/{jid}/workflow")
-async def job_workflow(request: Request, jid: int, action: str = Form(...), comment: str = Form("")):
+async def job_workflow(request: Request, jid: int, action: str = Form(...), comment: str = Form(""),
+                       generation: int = Form(0), revision: int | None = Form(None)):
     try:
-        await run_in_threadpool(workflow.act, request, jid, action, comment)
+        await run_in_threadpool(workflow.act, request, jid, action, comment, generation, revision)
     except ValueError as e:
         return RedirectResponse(f"/job/{jid}?wf_error={quote(str(e))}#workflow", status_code=303)
     return RedirectResponse(f"/job/{jid}#workflow", status_code=303)
@@ -821,25 +883,40 @@ async def api_job_workflow(request: Request, jid: int):
     """Согласование через REST API: {"action": "take|return|approve|sign|fixed|reopen", "comment": "…"}."""
     body = await json_body(request, {})
     try:
-        state = await run_in_threadpool(workflow.act, request, jid, str(body.get("action", "")), str(body.get("comment", "")))
+        state = await run_in_threadpool(workflow.act, request, jid, str(body.get("action", "")), str(body.get("comment", "")),
+                                        body.get("generation"), body.get("revision"))
     except ValueError as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=409)
     return {"ok": True, "state": state, "label": workflow.STATES[state]}
 
 
+@app.exception_handler(reports.Conflict)
+async def report_conflict(request, exc):
+    return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+
+
+def _source(job):
+    try:
+        return office.checked_source(core.job_dir(job["id"]), job)
+    except (RuntimeError, OSError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @app.get("/job/{jid}/file/{kind}")
 def job_file(jid: int, kind: str):
+    with core.state_lock(jid):
+        return _job_file(jid, kind)
+
+
+def _job_file(jid, kind):
     job = core.get_job(jid)
     if not job:
         raise HTTPException(404)
     if kind == "source":
-        src = office.find_source(core.job_dir(jid)) or os.path.join(core.job_dir(jid), "source.pdf")
-        if not os.path.exists(src):
-            raise HTTPException(404)
-        return FileResponse(src, filename=job["filename"])
-    state = core.load_state(jid)
-    if not state:
+        return FileResponse(_source(job), filename=job["filename"])
+    if job["status"] != "done":
         raise HTTPException(404, "Отчет еще не готов")
+    state = reports.current(job)
     st = core.load_settings()
     v = state.get("verify", {})
     fn = v.get("files", {}).get(kind)
@@ -851,7 +928,22 @@ def job_file(jid: int, kind: str):
     path = os.path.join(core.job_dir(jid), fn)
     if not os.path.exists(path):
         raise HTTPException(404, "Файл отчета не найден на сервере — нажмите «Пересобрать отчет» или проверьте документ заново")
-    return FileResponse(path, filename=os.path.basename(fn))
+    # FileResponse открывает путь позже, когда блокировка уже отпущена. Сохраняем снимок
+    # до выхода из state_lock, чтобы параллельная пересборка не подменила файл на лету.
+    with contextlib.ExitStack() as files:
+        snap = files.enter_context(tempfile.SpooledTemporaryFile(max_size=2**20))
+        with open(path, "rb") as fh:
+            while block := fh.read(2**20):
+                snap.write(block)
+        headers = FileResponse(path, filename=os.path.basename(fn)).headers
+        headers["content-length"] = str(snap.tell())
+        if "accept-ranges" in headers:
+            del headers["accept-ranges"]
+        snap.seek(0)
+        response = StreamingResponse(iter(lambda: snap.read(256 * 1024), b""), headers=headers,
+                                     background=BackgroundTask(snap.close))
+        files.pop_all()  # Снимок закрывает StreamingResponse после передачи последнего блока.
+        return response
 
 
 @app.get("/job/{jid}/page/{n}.png")
@@ -864,6 +956,7 @@ def job_page_img(jid: int, n: int):
         tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp.png"   # уникально: страницу может рисовать и задание
         try:
             import pymupdf
+
             from .pipeline.common import pdf_lock, safe_dpi
             dpi = int(core.load_settings().get("page_images_dpi") or 72)
             with pdf_lock(), pymupdf.open(src) as d:
@@ -923,16 +1016,18 @@ def _crop_png(src, n, x0, y0, x1, y1):
 def job_checks_xlsx(jid: int):
     """Стандарт оформления и сверка со справочником продукции — отдельной таблицей."""
     import openpyxl
-    from openpyxl.styles import Font
     from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    from openpyxl.styles import Font
+
     from .pipeline.exports import safe as _s
 
     def _safe(v):
         return _s(ILLEGAL_CHARACTERS_RE.sub("", v)) if isinstance(v, str) else v
-    state = core.load_state(jid)
-    job = core.get_job(jid)
-    if not state or not job:
-        raise HTTPException(404)
+    with core.state_lock(jid):
+        job = core.get_job(jid)
+        if not job or job["status"] != "done":
+            raise HTTPException(404)
+        state = reports.current(job)
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Оформление"
@@ -975,11 +1070,13 @@ def job_checks_xlsx(jid: int):
 
 def _indesign(jid, accepted_only=False):
     from .pipeline import indesign
-    state, job = core.load_state(jid), core.get_job(jid)
-    if not state or not job:
+    job = core.get_job(jid)
+    if not job:
         raise HTTPException(404, "Отчет еще не готов")
     st = core.load_settings()
-    js, n = indesign.build(run.report_findings(state, st), job["name"], jid,
+    state = reports.current(job)
+    st.update(state.get("report_options", {}))
+    js, _ = indesign.build(run.report_findings(state, st), job["name"], jid,
                            (st.get("service_url") or "").rstrip("/") + f"/job/{jid}" if st.get("service_url") else "",
                            accepted_only)
     name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", f"{job['name']}_правки_InDesign.jsx")[-150:]
@@ -990,7 +1087,8 @@ def _indesign(jid, accepted_only=False):
 @app.get("/api/jobs/{jid}/indesign.jsx")
 def job_indesign(request: Request, jid: int, accepted: int = 0):
     """Скрипт правок для Adobe InDesign: вносит исправления в макет, отмечает места для проверки."""
-    js, name = _indesign(jid, bool(accepted))
+    with core.state_lock(jid):
+        js, name = _indesign(jid, bool(accepted))
     users.audit(request, "download", jid, "скрипт правок InDesign")
     return Response(js.encode("ascii"), media_type="application/javascript",
                     headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
@@ -998,9 +1096,14 @@ def job_indesign(request: Request, jid: int, accepted: int = 0):
 
 @app.get("/job/{jid}/zip")
 def job_zip(jid: int):
-    state = core.load_state(jid)
-    if not state:
-        raise HTTPException(404)
+    with core.state_lock(jid):
+        job = core.get_job(jid)
+        if not job:
+            raise HTTPException(404)
+        return _job_zip(jid, reports.current(job))
+
+
+def _job_zip(jid, state):
     hide_docx = not state["verify"].get("ok") and not core.load_settings().get("report_allow_unverified")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -1023,7 +1126,6 @@ def _idle_job(jid, request=None):
     job = core.get_job(jid)
     if not job:
         raise HTTPException(404)
-    user = getattr(request.state, "user", None) if request else None
     if request and not _may_manage(request, job):
         raise HTTPException(403, "Удалять и перезапускать чужие задания может корректор или администратор")
     if job["status"] in ("running", "uploading"):
@@ -1033,8 +1135,9 @@ def _idle_job(jid, request=None):
 
 
 @app.post("/job/{jid}/delete")
-def job_delete(request: Request, jid: int):
+def job_delete(request: Request, jid: int, generation: int | None = Form(None)):
     job = _idle_job(jid, request)
+    _check_action(job, generation)
     if not core.claim_idle(jid, "deleting"):
         raise HTTPException(409, "Задание сейчас выполняется — дождитесь окончания проверки")
     core.delete_job(jid)
@@ -1044,26 +1147,14 @@ def job_delete(request: Request, jid: int):
 
 
 @app.post("/job/{jid}/restart")
-def job_restart(request: Request, jid: int):
+def job_restart(request: Request, jid: int, generation: int | None = Form(None)):
     job = _idle_job(jid, request)
-    d = core.job_dir(jid)
-    if not os.path.exists(os.path.join(d, "source.pdf")) and not office.find_source(d):
-        raise HTTPException(404, "Исходный файл задания не найден")
-    if not core.claim_idle(jid, "restarting"):
+    _check_action(job, generation)
+    _source(job)
+    if not core.restart_job(jid, request):
         raise HTTPException(409, "Задание сейчас выполняется — дождитесь окончания проверки")
     users.audit(request, "job_restart", jid, job["name"])
-    with core.state_lock(jid):
-        try:
-            for fn in os.listdir(d):
-                p = os.path.join(d, fn)
-                if not fn.startswith("source.") and fn != core.STATE_LOCK and os.path.isfile(p):
-                    os.remove(p)
-        finally:
-            core.CANCEL.discard(jid)                 # прежнее «Остановить» не относится к новой проверке
-            core.update_job(jid, status="queued", progress=0, step="В очереди", error="", attempts=0)
-    workflow.reset(request, jid, "документ проверен заново")
-    analytics.decisions_changed()                      # решения этого задания больше не участвуют в обучении
-    core.kick()
+    analytics.decisions_changed()
     return RedirectResponse(f"/job/{jid}", status_code=303)
 
 
@@ -1077,11 +1168,20 @@ async def health():
 
 @app.get("/api/jobs")
 def api_jobs(request: Request):
-    return [{k: v for k, v in j.items() if k != "settings"} for j in core.list_jobs(200, owner=users.own_only(request.state.user))]
+    return [_public_job(j) for j in core.list_jobs(200, owner=users.own_only(request.state.user))]
+
+
+def _public_job(job):
+    row = {k: v for k, v in job.items() if k not in ("settings", "wf_digest", "source_sha256", "restore_base")}
+    row["generation"] = core.edit_generation(job)
+    row["report_dirty"] = reports.dirty(job)
+    if row["report_dirty"]:
+        row.update(verify_ok=0, verify_score="")
+    return row
 
 
 @app.post("/api/jobs")
-async def api_create(request: Request, file: list[UploadFile] = File(...), profile: str = Form(""), mode: str = Form(""),
+async def api_create(request: Request, file: Annotated[list[UploadFile], File()], profile: str = Form(""), mode: str = Form(""),
                      author: str = Form(""), department: str = Form(""), doc_type: str = Form("")):
     ids = await _create_jobs(request, file, profile, mode, "", author, department, doc_type)
     if not ids:
@@ -1091,14 +1191,22 @@ async def api_create(request: Request, file: list[UploadFile] = File(...), profi
 
 @app.get("/api/jobs/{jid}")
 def api_job(jid: int):
+    with core.state_lock(jid):
+        return _job_info(jid)
+
+
+def _job_info(jid):
     job = core.get_job(jid)
     if not job:
         raise HTTPException(404)
-    job.pop("settings", None)
-    state = core.load_state(jid)
+    job = _public_job(job)
+    state = core.load_state(jid) if job["status"] == "done" else None
     if state:
         job["verify"] = {k: state["verify"].get(k) for k in ("ok", "passed", "total", "files")}
         job["findings_list"] = state["findings"]
+        job["coverage"] = state.get("coverage")
+        if job["report_dirty"]:
+            job["verify"] = None
     return job
 
 
@@ -1119,34 +1227,20 @@ async def json_body(request, default=None):
     return body
 
 
-def rebuild_job(jid, state=None, summary=None):
-    """Пересобирает DOCX и машинную проверку задания. Вызывать под core.state_lock(jid)."""
+def _editable(jid, body):
     job = core.get_job(jid)
-    state = state or core.load_state(jid)
-    if not state or not job:
+    if not job:
         raise HTTPException(404)
-    if summary is not None:
-        text = run.clean(yo(summary)).strip()
-        if not text:                                   # пустой итог — снова собирается автоматически
-            state["summary_edited"] = False
-        elif text != (state["meta"].get("summary") or "").strip():
-            state["meta"]["summary"] = text            # итог изменен вручную — больше не пересобирается
-            state["summary_edited"] = True
-    st = core.load_settings()
     try:
-        st.update(json.loads(job.get("settings") or "{}"))
-    except ValueError:
-        pass
-    state["verify"] = run.build_report(core.job_dir(jid), state, st, lambda m: None)
-    core.save_state(jid, state)
-    v = state["verify"]
-    core.update_job(jid, findings=v.get("count", 0), verify_ok=1 if v.get("ok") else 0,
-                    verify_score=f"{v.get('passed', 0)}/{v.get('total', 0)}", error=v.get("error") or "")
-    return v
+        reports.check(job, body.get("generation"), body.get("revision"))
+    except reports.Conflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return job
 
 
 def _edit_finding(jid, fid, body):
     with core.state_lock(jid):
+        job = _editable(jid, body)
         state = core.load_state(jid)
         if not state:
             raise HTTPException(404)
@@ -1161,17 +1255,19 @@ def _edit_finding(jid, fid, body):
                     raise HTTPException(400, "Пояснение не может быть пустым")
                 typ = body.get("type") if body.get("type") in TYPES else f.get("type")
                 fix, good = new.get("fix", f.get("fix") or ""), new.get("good", f.get("good") or "")
-                if typ != AUTHOR and good not in ("", "—") and good not in fix:
+                if typ != AUTHOR and good not in ("", "—") and any(part not in fix for part in good.split(" … ")):
                     raise HTTPException(400, "«Как правильно» (выделенный фрагмент) должно входить в исправленную цитату")
                 for k, v in new.items():
                     if v != f.get(k) and k in ("fix", "good"):
                         f.setdefault("orig_" + k, f.get(k))
                         f["edited"] = True
+                        f.pop("edits", None)
                     f[k] = v
                 if body.get("type") in TYPES:
                     f["type"] = body["type"]
+                reports.mark_dirty(job)
                 core.save_state(jid, state)
-                return {"ok": True, "finding": f}
+                return {"ok": True, "finding": f, "revision": job["revision"]}
     raise HTTPException(404)
 
 
@@ -1186,9 +1282,11 @@ async def api_finding(jid: int, fid: int, request: Request):
     return res
 
 
-def _rebuild(jid, summary):
+def _rebuild(jid, summary, body):
     with core.state_lock(jid):
-        return rebuild_job(jid, summary=summary)
+        job = _editable(jid, body)
+        reports.mark_dirty(job)
+        return reports.rebuild(job, core.load_state(jid), summary)
 
 
 @app.post("/api/jobs/{jid}/rebuild")
@@ -1197,7 +1295,7 @@ async def api_rebuild(jid: int, request: Request):
         raise HTTPException(403, "Пересобирать отчет может корректор или администратор")
     body = await json_body(request, {})
     summary = body.get("summary") if isinstance(body.get("summary"), str) else None
-    v = await run_in_threadpool(_rebuild, jid, summary)
+    v = await run_in_threadpool(_rebuild, jid, summary, body)
     users.audit(request, "rebuild", jid, f"{v.get('passed')}/{v.get('total')}")
     return {"ok": v.get("ok"), "passed": v.get("passed"), "total": v.get("total"), "count": v.get("count"),
             "checks": v.get("checks")}
@@ -1337,53 +1435,69 @@ async def api_bulk(request: Request):
     if status not in ("new", "accepted", "rejected"):
         raise HTTPException(400, "status: new | accepted | rejected")
     items = collections.defaultdict(set)
+    versions = {}
     for it in (body.get("items") if isinstance(body.get("items"), list) else [])[:5000]:
         try:
-            items[int(it["job"])].add(int(it["id"]))
+            jid, fid = int(it["job"]), int(it["id"])
+            version = {k: it.get(k) for k in ("generation", "revision")}
+            if versions.setdefault(jid, version) != version:
+                raise HTTPException(409, "В списке разные версии одного задания")
+            items[jid].add(fid)
         except (KeyError, TypeError, ValueError):
             continue
     user = getattr(request.state, "user", None)
     if users.own_only(user) is not None:                # разделение по отделам: только видимые задания
         items = {j: v for j, v in items.items() if users.job_visible(user, j)}
-    done = await run_in_threadpool(_bulk, items, status, False)
+    done = await run_in_threadpool(_bulk, items, status, versions)
     analytics.decisions_changed()
     users.audit(request, "bulk", ", ".join(map(str, done)), {"status": status, "changed": sum(done.values())})
-    if done and body.get("rebuild", True) is not False:
+    rebuilding = bool(done) and body.get("rebuild", True) is not False
+    if rebuilding:
         # отчеты пересобираются в фоне: сотни документов не держат запрос дольше таймаута nginx
-        threading.Thread(target=_rebuild_many, args=(list(done),), daemon=True).start()
-    return {"ok": True, "changed": done, "rebuilding": bool(done)}
+        threading.Thread(target=_rebuild_many, args=({j: versions[j]["generation"] or 0 for j in done},), daemon=True).start()
+    return {"ok": True, "changed": done, "rebuilding": rebuilding}
 
 
 def _rebuild_many(jids):
-    for jid in jids:
-        while core.PAUSED.is_set():                    # восстановление из копии — пересборка подождет
-            time.sleep(5)
-        try:
-            with core.state_lock(jid):
-                rebuild_job(jid)
-        except Exception:  # noqa
-            core.log.exception("фоновая пересборка отчета %s", jid)
+    for jid, generation in jids.items():
+        while True:
+            with core.service_activity() as admitted:
+                if admitted:
+                    try:
+                        with core.state_lock(jid):
+                            job = core.get_job(jid)
+                            if (job and job["status"] == "done" and core.edit_generation(job) == generation
+                                    and reports.dirty(job) and not reports.locked(job)):
+                                reports.rebuild(job, core.load_state(jid))
+                    except Exception:  # noqa
+                        core.log.exception("фоновая пересборка отчета %s", jid)
+                    break
+            time.sleep(1)
 
 
-def _bulk(items, status, rebuild):
+def _bulk(items, status, versions):
+    # Сверяем весь набор до первой записи. При конфликте ни одно решение не меняется.
+    if not items:
+        return {}
     done = {}
-    for jid, ids in items.items():
-        with core.state_lock(jid):
-            state = core.load_state(jid)
-            if not state:
-                continue
-            n = 0
-            for f in state["findings"]:
-                if f["id"] in ids and f.get("status") != status:
-                    f["status"] = status
-                    f.pop("auto", None)
-                    n += 1
-            if not n:
-                continue
-            core.save_state(jid, state)
-            if rebuild:
-                rebuild_job(jid, state)
-            done[jid] = n
+    with core.bulk_state_lock(items):
+        jobs = {jid: _editable(jid, versions[jid]) for jid in items}
+        for jid, ids in items.items():
+            with core.state_lock(jid):
+                state = core.load_state(jid)
+                if not state:
+                    continue
+                n = 0
+                for f in state["findings"]:
+                    if f["id"] in ids and f.get("status") != status:
+                        f["status"] = status
+                        f.pop("auto", None)
+                        n += 1
+                if not n:
+                    continue
+                reports.mark_dirty(jobs[jid])
+                core.save_state(jid, state)
+                done[jid] = n
     return done
 
 
@@ -1422,7 +1536,8 @@ def run_prompt_info():
     custom = core.CUSTOM_PROMPT
     files = sorted(f for f in os.listdir(pd) if f.endswith(".md") and f != "custom_prompt.md")
     active = custom if os.path.exists(custom) else os.path.join(pd, files[-1])
-    first = open(active, encoding="utf-8").readline().strip("# \n")
+    with open(active, encoding="utf-8") as fh:
+        first = fh.readline().strip("# \n")
     return {"name": os.path.basename(active), "title": first, "custom": os.path.exists(custom),
             "size": os.path.getsize(active), "path": active}
 
@@ -1478,7 +1593,7 @@ def settings_export(secrets_too: int = 0):
 
 
 @app.post("/settings/import")
-async def settings_import(request: Request, file: UploadFile = File(...)):
+async def settings_import(request: Request, file: Annotated[UploadFile, File()]):
     try:
         data = json.loads((await file.read()).decode("utf-8"))
         assert isinstance(data, dict)
@@ -1507,19 +1622,21 @@ def settings_reset(request: Request):
 
 
 @app.post("/settings/prompt")
-async def settings_prompt(request: Request, file: UploadFile = File(None), reset: str = Form("")):
+def settings_prompt(request: Request, file: Annotated[UploadFile | None, File()] = None, reset: str = Form("")):
     custom = core.CUSTOM_PROMPT
     if reset:
+        with core.db() as c:
+            c.execute("INSERT OR IGNORE INTO app_meta VALUES('prompt_migrated',1)")
         if os.path.exists(custom):
             os.remove(custom)
     elif file is not None:
         try:
-            text = (await file.read()).decode("utf-8")
+            text = file.file.read().decode("utf-8")
         except UnicodeDecodeError:
             raise HTTPException(400, "Мастер-промпт должен быть текстовым файлом в кодировке UTF-8 (.md)")
         if "МАСТЕР-ПРОМПТ" not in text[:300]:
             raise HTTPException(400, "Файл не похож на мастер-промпт: в первой строке нет «МАСТЕР-ПРОМПТ»")
-        tmp = f"{custom}.{os.getpid()}.tmp"            # задание, начатое в этот момент, не прочитает половину файла
+        tmp = f"{custom}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(text)
         os.replace(tmp, custom)
@@ -1574,7 +1691,8 @@ def new_token(request: Request):
 
 # ------------------------------------------------------------------ документация
 def render_md(name, single=False):
-    text = open(os.path.join(DOCS_DIR, name + ".md"), encoding="utf-8").read()
+    with open(os.path.join(DOCS_DIR, name + ".md"), encoding="utf-8") as fh:
+        text = fh.read()
     text = re.sub(r"\]\(images/", "](/docs-files/images/", text)
     if single:
         text = re.sub(r"\]\((\w+)\.md(#[^)]+)?\)", lambda m: f"]({m.group(2) or '#doc-' + m.group(1)})", text)
@@ -1583,7 +1701,7 @@ def render_md(name, single=False):
     html = markdown.markdown(text, extensions=["tables", "fenced_code", "toc", "attr_list", "admonition"],
                              extension_configs={"toc": {"slugify": slugify_unicode}})
     return re.sub(r'<pre><code class="language-mermaid">(.*?)</code></pre>',
-                  lambda m: '<pre class="mermaid">' + m.group(1) + "</pre>", html, flags=re.S)
+                  lambda m: '<pre class="mermaid">' + m.group(1) + "</pre>", html, flags=re.DOTALL)
 
 
 @app.get("/docs/all", response_class=HTMLResponse)

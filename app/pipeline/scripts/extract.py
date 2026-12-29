@@ -3,8 +3,14 @@
 # Запуск:  python extract.py "input.pdf" [--png ПАПКА]
 # --png ПАПКА — сохранить изображения страниц (72 dpi) для визуальной проверки.
 # Папка должна быть рабочей, а не папкой с исходными документами.
-import sys, json, re, unicodedata, os, difflib
+import json
+import os
+import re
+import sys
+import unicodedata
+
 import pymupdf
+from toc import toc_match
 
 ARGS = [a for a in sys.argv[1:]]
 PNG = None
@@ -13,9 +19,19 @@ if "--png" in ARGS:
 PATH = ARGS[0] if ARGS else "input.pdf"
 doc = pymupdf.open(PATH)
 
-PREP = set("в во на за к ко с со о об обо от ото по до из изо без безо для при про над надо под подо перед передо через чрез между меж около кроме вместо сверх вдоль внутрь вроде вслед мимо ради среди сквозь согласно благодаря вопреки насчет".split())
-UNION = set("и а но да или либо что чтобы как если чем то тоже также причем притом зато однако когда пока хотя будто словно точно".split())
-PART = set("не ни же ли бы б ведь вот вон лишь только именно даже уж уже".split())
+PREP = {
+    'в', 'во', 'на', 'за', 'к', 'ко', 'с', 'со', 'о', 'об', 'обо', 'от', 'ото', 'по', 'до', 'из', 'изо',
+    'без', 'безо', 'для', 'при', 'про', 'над', 'надо', 'под', 'подо', 'перед', 'передо', 'через', 'чрез',
+    'между', 'меж', 'около', 'кроме', 'вместо', 'сверх', 'вдоль', 'внутрь', 'вроде', 'вслед', 'мимо', 'ради',
+    'среди', 'сквозь', 'согласно', 'благодаря', 'вопреки', 'насчет'
+}
+UNION = {
+    'и', 'а', 'но', 'да', 'или', 'либо', 'что', 'чтобы', 'как', 'если', 'чем', 'то', 'тоже', 'также',
+    'причем', 'притом', 'зато', 'однако', 'когда', 'пока', 'хотя', 'будто', 'словно', 'точно'
+}
+PART = {
+    'не', 'ни', 'же', 'ли', 'бы', 'б', 'ведь', 'вот', 'вон', 'лишь', 'только', 'именно', 'даже', 'уж', 'уже'
+}
 STOP = PREP | UNION | PART
 if os.environ.get("KORREKTOR_HANGING_WORDS"):            # список из настройки «Список висячих слов»
     STOP = {w.lower() for w in os.environ["KORREKTOR_HANGING_WORDS"].split() if w.strip()}
@@ -40,14 +56,15 @@ TYPO_RX = [
     ("цифра слитно со словом", r"(?<![\w])\d+[A-Z]?[а-я\u0451]{3,}"),
     ("двойной пробел", r"[^\s=][ \u00a0]{2,}[^\s=]"),
     ("неверный знак градуса", r"[\u02da\u00ba][CС]?"),
-    ("прямые кавычки", r'"[^"\n]{1,40}"'),
+    ("прямые кавычки", r'(?<![\d½¼¾])"(?!\s)[^"\n]{1,40}"'),
     ("дюйм апострофами", r"\d\s*(?:''|\u2019\u2019)"),
     ("знак = без отбивки", r"[\wА-я\u0401\u0451]=[\wА-я\u0401\u0451]|[\wА-я\u0401\u0451]= \S|\S =[\wА-я\u0401\u0451]"),
     ("единица слитно с числом", r"\d(?:л|В|Вт|кВт|Гц|об/мин)\b"),
-    ("× без отбивки", r"\d[×xх]\d"),
+    ("× без отбивки", r"\d[×xх*]\d"),
     ("запись «м вод. ст.»", r"м\.\s?вод|вод\.ст"),
 ]
-STD = re.compile(r"(ГОСТ|СП|СНиП|ТУ|ФЗ|ISO|IEC|МЭК|EN|DIN|№|ТР)\s*[\w.]*$")
+STD = re.compile(r"(?:\b(?:ГОСТ|ОСТ|СТО|СП|СНиП|ТУ|ФЗ|ISO|IEC|МЭК|EN|DIN|ТР)|№)"
+                 r"(?:\s+[А-ЯЁA-Z]{1,8}){0,2}\s*[\w.]*$")
 
 
 def merge_baseline(bl):
@@ -136,7 +153,7 @@ for pno, page in enumerate(doc, 1):
         for _l in _b.get("lines", []):
             for _s in _l["spans"]:
                 _s["text"] = "".join(c["c"] for c in _s.get("chars", []))
-    head, foot, lines = [], [], []
+    head_rows, foot_rows, lines = [], [], []
     for bi, b in enumerate(d["blocks"]):
         if b.get("type", 0) != 0: continue
         bl = merge_baseline(b.get("lines", []))
@@ -144,10 +161,13 @@ for pno, page in enumerate(doc, 1):
             x0, y0, x1, y1 = ln["bbox"]
             txt = CTRL.sub("", "".join(s["text"] for s in ln["spans"])).rstrip()
             if not txt.strip(): continue
-            if y1 < h * 0.08: head.append(txt); continue
-            if y0 > h * 0.92: foot.append(txt); continue
-            lines.append({"block": bi, "line": li, "y": round(y0, 1), "text": txt,
-                          "last": li == len(bl) - 1})
+            # В поля страницы могут попасть и пункты списка. Сохраняем их геометрию
+            # отдельно, чтобы проверка верстки отличала их от повторяющейся шапки.
+            zone = head_rows if y1 < h * 0.08 else foot_rows if y0 > h * 0.92 else lines
+            zone.append({"block": bi, "line": li, "y": round(y0, 1), "text": txt,
+                         "x": round(x0, 1), "right": round(x1, 1), "height": round(y1 - y0, 1),
+                         "last": li == len(bl) - 1})
+    head, foot = [r["text"] for r in head_rows], [r["text"] for r in foot_rows]
     # Нумерация всегда физическая: номер = порядковый номер страницы в файле.
     # Печатные номера из колонтитулов сохраняем отдельно и используем только для сверки.
     printed = None
@@ -158,14 +178,19 @@ for pno, page in enumerate(doc, 1):
     for ln in lines:
         m = CLAUSE.match(ln["text"])
         if m: clause = m.group(1); break
+    # Признак доступен и при отключенной проверке файла перед печатью.
+    big_image = any(pymupdf.Rect(b["bbox"]).get_area() > .6 * w * h
+                    for b in d["blocks"] if b.get("type") == 1)
     pages.append({"pdf_page": pno, "page": pno, "printed": printed, "clause_from": clause,
-                  "head": head, "foot": foot, "lines": lines})
+                  "big_image": big_image,
+                  "head": head, "foot": foot, "lines": lines, "page_height": h,
+                  "head_rows": head_rows, "foot_rows": foot_rows})
 
     text = page.get_text()
     for t in re.findall(r"\S+", text):
-        core = t.strip('.,;:()[]«»""\u201c\u201d\u2033\u2032')
+        core = t.strip('.,;:()[]«»"\u201c\u201d\u2033\u2032')
         if not core: continue
-        kk = set(kind(c) for c in core)
+        kk = {kind(c) for c in core}
         if "c" in kk and "l" in kk:
             mixed.setdefault(core, []).append(pno)
     for m in re.finditer(r"\d[\d.,]*[ \u00a0]?(?:мм|см|мкм|МПа|бар|кг|м\u00b3|°С|°C|кВт|шт)\b|\d[\d.,]*[ \u00a0]?м\b", text):
@@ -182,7 +207,7 @@ for pno, page in enumerate(doc, 1):
     for cat, rx in TYPO_RX:
         for m in re.finditer(rx, text):
             if cat == "дефис в диапазоне":
-                before = text[max(0, m.start() - 14):m.start()]
+                before = text[max(0, m.start() - 32):m.start()]
                 a, b = (float(x.replace(",", ".")) for x in m.groups())
                 if a >= b or STD.search(before) or re.search(r"[A-Za-z]\s*$", before):
                     continue                     # номер стандарта, год, код изделия
@@ -196,7 +221,7 @@ for p in pages:
         if len(rows) < 2: continue
         for ln in rows:
             if ln["last"] or ln["text"].rstrip().endswith("-"): continue
-            w = ln["text"].rstrip().strip('.,;:!?»""\u201c\u201d').split()
+            w = ln["text"].rstrip().strip('.,;:!?»"\u201c\u201d').split()
             if not w: continue
             if w[-1].lower() in STOP:
                 dangling.append({"page": p["pdf_page"], "block": bi, "tail": " ".join(w[-4:])})
@@ -231,12 +256,14 @@ for pno, page in enumerate(doc, 1):
         m = re.match(r"^(\d{1,2})$", ws[0]) if ws else None
         if m and len(ws) > 2 and ws[1] == "ряд":
             nums = []
-            for a_, b_ in zip(ws[2:], ws[3:]):          # первые два соседних числа ряда
+            for i in range(2, len(ws) - 1):          # первые два соседних числа ряда
+                a_, b_ = ws[i], ws[i + 1]
                 if NUM.match(a_) and NUM.match(b_):
                     nums = [a_, b_]; break
             if nums:
                 seq.append((int(ws[0]), nums))
-    for (n1, a), (n2, b) in zip(seq, seq[1:]):
+    for i in range(1, len(seq)):
+        (n1, a), (n2, b) = seq[i - 1], seq[i]
         try:
             a0, a1, b0, b1 = tofloat(a[0]), tofloat(a[1]), tofloat(b[0]), tofloat(b[1])
         except ValueError:
@@ -250,28 +277,6 @@ for pno, page in enumerate(doc, 1):
 # --- содержание и ссылки «стр. N» (п. 3.4.2) ---
 toc_issues, page_refs = [], []
 heads = {p["pdf_page"]: " ".join(p["head"] + [ln["text"] for ln in p["lines"][:6]]) for p in pages}
-class _Toc:
-    def __init__(self, title, num):
-        self.g = (None, title, num)
-
-    def group(self, i):
-        return self.g[i]
-
-
-def toc_match(text):
-    """Строка содержания «Заголовок …… 12» — разбор без регулярного выражения с возвратами
-    (на строках с сотнями пробелов прежнее выражение работало секундами)."""
-    t = text.rstrip()
-    m = re.search(r"(\d{1,3})$", t)
-    if not m or (m.start() and t[m.start() - 1].isdigit()):
-        return None
-    head = t[:m.start()]
-    title = head.rstrip(".\u2026\ufffd·_ \t")
-    if len(head) - len(title) < 3 or len(title.strip()) < 4:
-        return None
-    return _Toc(title.strip(), m.group(1))
-
-
 for p in pages:
     toc = []
     for ln in p["lines"]:
@@ -326,7 +331,7 @@ for pno, page in enumerate(doc, 1):
             if img_rects is None:
                 try:                                   # положение картинок без распаковки каждой (get_image_rects)
                     img_rects = [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()]
-                except Exception:
+                except (RuntimeError, ValueError, KeyError, TypeError):
                     img_rects = []
                 words = page.get_text("words")
             words_in = [w for w in words if pymupdf.Rect(w[:4]).intersects(r)]
@@ -346,31 +351,32 @@ out = {"file": PATH, "pages_count": doc.page_count,
        "latin_single_letters": lat_single, "typography": TYPO,
        "table_issues": table_issues, "toc_issues": toc_issues, "page_refs": page_refs,
        "running_titles": running, "empty_pages": empty_pages, "placeholders": placeholders}
-json.dump(out, open("dump.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+with open("dump.json", "w", encoding="utf-8") as stream:
+    json.dump(out, stream, ensure_ascii=False, indent=1)
 
 print("страниц:", doc.page_count)
 print("нумерация: физические страницы PDF, отсчет от первой страницы файла")
 print("печатные номера в колонтитулах (только для сверки):", [p["printed"] for p in pages])
-print("\nСМЕШЕНИЕ АЛФАВИТОВ (%d):" % len(mixed))
+print(f"\nСМЕШЕНИЕ АЛФАВИТОВ ({len(mixed)}):")
 for t, ps in mixed.items():
     print("  ", repr(t), "стр.", ps, [f"{c}=U+{ord(c):04X}" for c in t if kind(c) in "cl"])
-print("\nЧИСЛО БЕЗ ПРОБЕЛА ОТ ЕДИНИЦЫ (%d):" % len(nogap))
+print(f"\nЧИСЛО БЕЗ ПРОБЕЛА ОТ ЕДИНИЦЫ ({len(nogap)}):")
 for r in nogap[:40]: print("   стр.", r["page"], repr(r["text"]))
-print("\nКИРИЛЛИЧЕСКАЯ «х» КАК ЗНАК УМНОЖЕНИЯ (%d):" % len(cyr_times))
+print(f"\nКИРИЛЛИЧЕСКАЯ «х» КАК ЗНАК УМНОЖЕНИЯ ({len(cyr_times)}):")
 for r in cyr_times[:20]: print("   стр.", r["page"], repr(r["text"]))
-print("\nОДИНОЧНАЯ ЛАТИНСКАЯ БУКВА В РУССКОМ ТЕКСТЕ (%d):" % len(lat_single))
+print(f"\nОДИНОЧНАЯ ЛАТИНСКАЯ БУКВА В РУССКОМ ТЕКСТЕ ({len(lat_single)}):")
 for r in lat_single: print("   стр.", r["page"], repr(r["text"]))
-print("\nВИСЯЧИЕ ПРЕДЛОГИ И СОЮЗЫ (%d):" % len(dangling))
+print(f"\nВИСЯЧИЕ ПРЕДЛОГИ И СОЮЗЫ ({len(dangling)}):")
 for r in dangling: print("   стр.", r["page"], "…", repr(r["tail"]))
 print("\nТИПОГРАФИКА ПО КАТЕГОРИЯМ (разбирать категорию целиком, п. 3.4.2):")
 for cat, items in TYPO.items():
     if items:
         print(f"   {cat} ({len(items)}):", ", ".join(sorted({f'стр. {r["page"]} {r["text"]!r}' for r in items})[:8]))
-print("\nТАБЛИЦЫ (%d):" % len(table_issues))
+print(f"\nТАБЛИЦЫ ({len(table_issues)}):")
 for r in table_issues[:30]: print("   стр.", r["page"], r["kind"] + ":", repr(r["text"]))
-print("\nСОДЕРЖАНИЕ (%d):" % len(toc_issues))
+print(f"\nСОДЕРЖАНИЕ ({len(toc_issues)}):")
 for r in toc_issues: print("   стр.", r["page"], repr(r["text"]), "→ указано", r["printed"], "| найдено на", r["found"], "|", r["kind"])
-print("\nССЫЛКИ «стр. N» (%d):" % len(page_refs))
+print(f"\nССЫЛКИ «стр. N» ({len(page_refs)}):")
 for r in page_refs: print("   стр.", r["page"], repr(r["text"]), "" if r["exists"] else "← СТРАНИЦЫ НЕТ")
 print("\nКОЛОНТИТУЛЫ (проверить, что соответствуют разделу):")
 for t, ps in running.items(): print(f"   {ps[0]}–{ps[-1]} ({len(ps)} стр.): {t!r}")

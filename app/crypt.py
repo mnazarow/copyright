@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Шифрование резервных копий: AES-256-GCM, ключ из пароля по scrypt (N=2^15, r=8, p=1).
 
 Формат файла: «KORREKTOR-ENC1\\n» (15 байт) + соль (16) + nonce (12) + шифротекст + тег GCM (16).
@@ -46,8 +45,7 @@ def encrypt_file(src, dst, password):
     enc = Cipher(algorithms.AES(_key(password, salt)), modes.GCM(nonce)).encryptor()
     with open(src, "rb") as fi, open(dst, "wb") as fo:
         fo.write(MAGIC + salt + nonce)
-        for chunk in iter(lambda: fi.read(CHUNK), b""):
-            fo.write(enc.update(chunk))
+        fo.writelines(enc.update(chunk) for chunk in iter(lambda: fi.read(CHUNK), b""))
         fo.write(enc.finalize())
         fo.write(enc.tag)
 
@@ -79,7 +77,7 @@ def decrypt_file(src, dst, password):
                     left -= len(chunk)
                     fo.write(dec.update(chunk))
                 fo.write(dec.finalize())
-        except Exception as e:  # noqa — InvalidTag и ошибки чтения
+        except Exception as e:
             try:
                 os.remove(dst)
             except OSError:

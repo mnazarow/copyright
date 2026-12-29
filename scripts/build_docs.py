@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """Сборка документации одним файлом Word: docs/Корректор_документация.docx.
 
     python3 scripts/build_docs.py            # нужен pandoc (apt install pandoc) и python-docx
@@ -13,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOCS = os.path.join(ROOT, "docs")
@@ -29,6 +28,8 @@ def slug(text):
 
 def prepare(name, text):
     """Markdown сервиса → Markdown для pandoc: врезки, ссылки между разделами, пути картинок."""
+    # Цветные значки в Word и LibreOffice без шрифта эмодзи могут выглядеть как пробелы.
+    text = text.replace("✅", "✓").replace("❌", "✗").replace("⛔", "стоп")
     # врезки «!!! note "Заголовок"» → цитата с жирным заголовком
     out, lines, i = [], text.splitlines(), 0
     while i < len(lines):
@@ -48,16 +49,27 @@ def prepare(name, text):
         out.append(lines[i])
         i += 1
     text = "\n".join(out)
-    # ссылки на другие разделы → внутренние якоря документа
-    text = re.sub(r"\]\((\w+)\.md#([^)]+)\)", lambda m: f"](#{m.group(2)})", text)
+    # В словаре, инструкции и FAQ встречаются одинаковые заголовки. Word требует
+    # уникальное имя закладки во всём документе, а не только внутри одной главы.
+    text = re.sub(r"\]\((?:(\w+)\.md)?#([^)]+)\)", lambda m: f"](#{m.group(1) or name}-{m.group(2)})", text)
     text = re.sub(r"\]\((\w+)\.md\)", lambda m: f"](#раздел-{m.group(1)})", text)
     text = re.sub(r"\]\(images/", "](" + os.path.join(DOCS, "images") + "/", text)
     # якорь раздела на заголовке первого уровня
-    text = re.sub(r"^# (.+)$", lambda m: f"# {m.group(1)} {{#раздел-{name}}}", text, count=1, flags=re.M)
-    # якоря заголовков как в веб-версии (для ссылок вида раздел.md#3-показатели)
-    text = re.sub(r"^(#{2,4}) (.+?)\s*$", lambda m: f"{m.group(1)} {m.group(2)} {{#{slug(m.group(2))}}}"
-                  if "{#" not in m.group(2) else m.group(0), text, flags=re.M)
-    return text
+    text = re.sub(r"^# (.+)$", lambda m: f"# {m.group(1)} {{#раздел-{name}}}", text, count=1, flags=re.MULTILINE)
+    used = set()
+
+    def heading(m):
+        if "{#" in m.group(2):
+            return m.group(0)
+        base = anchor = f"{name}-{slug(m.group(2))}"
+        n = 1
+        while anchor in used:
+            anchor = f"{base}_{n}"
+            n += 1
+        used.add(anchor)
+        return f"{m.group(1)} {m.group(2)} {{#{anchor}}}"
+
+    return re.sub(r"^(#{2,4}) (.+?)[ \t]*$", heading, text, flags=re.MULTILINE)
 
 
 def prompt_version():
@@ -70,24 +82,30 @@ def prompt_version():
 
 
 def main():
-    version = open(os.path.join(ROOT, "VERSION")).read().strip()
+    version = Path(ROOT, "VERSION").read_text(encoding="utf-8").strip()
     parts = []
     for n in PAGES:
-        parts.append(prepare(n, open(os.path.join(DOCS, n + ".md"), encoding="utf-8").read()))
-    br = '\n\n```{=openxml}\n<w:p><w:r><w:br w:type="page"/></w:r></w:p>\n```\n\n'
-    md = br.join(parts)
-    tmp = tempfile.mkdtemp()
+        parts.append(prepare(n, Path(DOCS, n + ".md").read_text(encoding="utf-8")))
+    # Разрывы после титула и содержания задаются в finish. Между главами
+    # принудительный разрыв иногда оставлял на странице единственную строку.
+    md = "\n\n".join(parts)
+    with tempfile.TemporaryDirectory() as tmp:
+        build(tmp, md, version)
+    print("Готово:", OUT)
+
+
+def build(tmp, md, version):
     src = os.path.join(tmp, "all.md")
-    open(src, "w", encoding="utf-8").write(md)
+    Path(src).write_text(md, encoding="utf-8")
     ref = os.path.join(tmp, "ref.docx")
     subprocess.run(["pandoc", "-o", ref, "--print-default-data-file", "reference.docx"], check=True)
     style_reference(ref)
     raw = os.path.join(tmp, "raw.docx")
-    subprocess.run(["pandoc", src, "-f", "markdown+pipe_tables+fenced_code_blocks+header_attributes-implicit_figures",
+    # Без smart, чтобы флаги командной строки в тексте сохраняли оба дефиса.
+    subprocess.run(["pandoc", src, "-f", "markdown+pipe_tables+fenced_code_blocks+header_attributes-implicit_figures-smart",
                     "-t", "docx", "--reference-doc", ref, "--resource-path", DOCS, "-o", raw,
                     "--metadata", "lang=ru-RU"], check=True)
     finish(raw, OUT, version)
-    print("Готово:", OUT)
 
 
 def style_reference(path):

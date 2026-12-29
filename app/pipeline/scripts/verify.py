@@ -1,7 +1,11 @@
 # verify.py v2 — машинная проверка отчета. Печатает PASS/FAIL по каждому требованию.
 # Запуск:  python verify.py otchet.docx findings.json [dump.json]
 # Возвращает код 1, если есть FAIL.
-import sys, json, re, os
+import json
+import os
+import re
+import sys
+
 from docx import Document
 from docx.shared import Pt
 
@@ -10,16 +14,18 @@ FIND = sys.argv[2] if len(sys.argv) > 2 else "findings.json"
 DUMP = sys.argv[3] if len(sys.argv) > 3 else "dump.json"
 
 res, d = [], Document(DOCX)
-DATA = json.load(open(FIND, encoding="utf-8"))
+with open(FIND, encoding="utf-8") as stream:
+    DATA = json.load(stream)
 REJ = DATA.get("rejected", [])
 REV = {r.get("category") for r in DATA.get("reviewed", [])}
+SKIP = {r.get("category") for r in DATA.get("skipped_categories", []) if r.get("reason")}
 # ВАЖНО: порядок тот же, что в build.py, иначе строки таблицы и записи разъедутся.
 F = sorted(DATA["findings"],
            key=lambda r: (int(r["page"]) if str(r["page"]).isdigit() else 999, str(r["clause"])))
 
 TYPES = {"Орфография", "Пунктуация", "Грамматика", "Стилистика", "Типографика",
          "Единообразие", "Логика", "Требует проверки автором"}
-FAKE_TYPES = {"Структура", "Верстка", "Верстка", "Математика", "Терминология", "Синтаксис",
+FAKE_TYPES = {"Структура", "Верстка", "Математика", "Терминология", "Синтаксис",
               "Оформление", "Фактология", "Ссылки", "Форматирование", "Смысл", "Редактура"}
 COLS = ["№", "Стр., пункт", "Тип", "Как в документе", "Как правильно", "Пояснение"]
 # слова, которых не должно быть в колонке-исправлении (кроме случаев, когда они есть и в оригинале)
@@ -71,7 +77,7 @@ def runs(cell, color):
 
 def markers(txt):
     """части маркера из ячейки «Как в документе»: bold-фрагменты"""
-    return None
+    return
 
 
 no_page, no_red, no_green, no_note = [], [], [], []
@@ -96,8 +102,8 @@ for i, row in enumerate(t.rows[1:], 1):
         bad_type.append(i)
     # комментарий в исправлении: слово-маркер, которого нет в оригинальной цитате
     if c[4].text.strip() not in {"—", "-", "–", ""}:
-        extra = set(m.group(0).lower() for m in COMMENT.finditer(c[4].text)) - \
-                set(m.group(0).lower() for m in COMMENT.finditer(c[3].text))
+        extra = {m.group(0).lower() for m in COMMENT.finditer(c[4].text)} - \
+                {m.group(0).lower() for m in COMMENT.finditer(c[3].text)}
         if extra:
             comment.append(i)
     # исправление не должно дословно повторять оригинал, кроме случая «показ стыка строк»
@@ -108,9 +114,8 @@ for i, row in enumerate(t.rows[1:], 1):
     src, fx = c[3].text, c[4].text
     for cell, text in ((c[3], src), (c[4], fx)):
         for r in cell.paragraphs[0].runs:
-            if r.font.color and r.font.color.rgb and r.bold:
-                if r.text.strip() and r.text not in text:
-                    notfound.append((i, r.text[:25]))
+            if r.font.color and r.font.color.rgb and r.bold and r.text.strip() and r.text not in text:
+                notfound.append((i, r.text[:25]))
     f = F[i - 1] if i - 1 < len(F) else {}
     for key, col in (("bad", c[3].text), ("good", c[4].text)):
         mk = str(f.get(key, ""))
@@ -151,8 +156,10 @@ else:
     chk("итог без рекомендаций и советов", False, "не найден заголовок «Итог»")
 
 missing = []
+dump = None
 if os.path.exists(DUMP):
-    dump = json.load(open(DUMP, encoding="utf-8"))
+    with open(DUMP, encoding="utf-8") as stream:
+        dump = json.load(stream)
     # страница = основной текст + колонтитулы (обложка и задняя обложка часто попадают в зону колонтитулов)
     pages = {p["pdf_page"]: re.sub(r"[\s\u00a0]+", "", " ".join(
                  [ln["text"] for ln in p["lines"]] + p.get("head", []) + p.get("foot", [])))
@@ -172,8 +179,10 @@ else:
     chk("цитаты привязаны к верным страницам PDF", False, "нет dump.json — сначала запусти extract.py")
 
 cand_missing = []
+dump = None
 if os.path.exists(DUMP):
-    dump = json.load(open(DUMP, encoding="utf-8"))
+    with open(DUMP, encoding="utf-8") as stream:
+        dump = json.load(stream)
     hay = re.sub(r"[\s\u00a0]+", "", " ".join(f["src"] for f in F) + " " +
                  " ".join(str(r.get("text", "")) for r in REJ))
     cands = set(dump.get("mixed_alphabet_tokens", {}).keys())
@@ -185,22 +194,25 @@ if os.path.exists(DUMP):
     for c in sorted(cands):
         if re.sub(r"[\s\u00a0]+", "", c).replace("\u0451", "\u0435") not in hay:
             cand_missing.append(c)
-    # категории (п. 3.4.2): каждая непустая категория должна быть отмечена в "reviewed"
+    # Категории п. 3.4.2 и другие явные пропуски указываются в результате и в шапке.
     cats = {k: v for k, v in dump.get("typography", {}).items() if v}
     for key, name in (("table_issues", "таблицы"), ("toc_issues", "содержание"),
                       ("page_refs", "ссылки «стр. N»")):
         if dump.get(key):
             cats[name] = dump[key]
-    for name in cats:
-        if name not in REV:
-            cand_missing.append("категория: " + name)
     # пустые страницы и заглушки должны быть названы в шапке отчета
     head_txt = " ".join(DATA["document"].get("header_lines", [])).lower()
+    for name in sorted(set(cats) | SKIP):
+        if name in SKIP:
+            if name in REV or name.lower() not in head_txt or not DATA.get("coverage", {}).get("partial"):
+                cand_missing.append("не обозначен пропуск: " + name)
+        elif name not in REV:
+            cand_missing.append("категория: " + name)
     if dump.get("placeholders") and "заглуш" not in head_txt:
         cand_missing.append("шапка: не указаны серые заглушки")
     if dump.get("empty_pages") and "пуст" not in head_txt:
         cand_missing.append("шапка: не указаны пустые страницы")
-    chk("все кандидаты extract.py рассмотрены", not cand_missing,
+    chk("кандидаты extract.py учтены, пропуски обозначены", not cand_missing,
         f"не рассмотрено {len(cand_missing)}: {cand_missing[:12]}")
 else:
     chk("все кандидаты extract.py рассмотрены", False, "нет dump.json")
@@ -211,25 +223,27 @@ if not os.path.exists(ref_path):
     # Сверка не задана — проверка все равно считается пройденной, чтобы число проверок не плавало.
     chk("эталонные дефекты найдены (reference_findings.json не задан — сверка пропущена)", True, "")
 else:
-    ref = json.load(open(ref_path, encoding="utf-8"))["findings"]
+    with open(ref_path, encoding="utf-8") as stream:
+        ref = json.load(stream)["findings"]
     hay = re.sub(r"[\s\u00a0]+", "", " ".join(f["src"] + f["fix"] + f["note"] for f in F)).lower()
     absent = []
     for r in ref:
         key = re.sub(r"[\s\u00a0]+", "", r["key"]).lower()
         if key not in hay:
             absent.append(r["key"])
-    chk("эталонные дефекты найдены (%d)" % len(ref), not absent,
+    chk(f"эталонные дефекты найдены ({len(ref)})", not absent,
         f"не найдено {len(absent)}: {absent}")
 
 # Проверка 25: буквы с двумя точками (U+0451, U+0401) в файле отчета быть не должно.
-raw = ""
+import zipfile
+
 try:
-    import zipfile
     with zipfile.ZipFile(DOCX) as z:
         raw = b"".join(z.read(n) for n in z.namelist() if n.startswith("word/")).decode("utf-8", "ignore")
-except Exception as e:
-    raw = ""
+except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
+    raise RuntimeError("Не удалось проверить содержимое DOCX") from exc
 import html as _html
+
 raw = _html.unescape(raw)                       # буква может быть записана сущностью &#1105;
 raw = raw.replace("&#1105;", "\u0451").replace("&#1025;", "\u0401")
 yo = [c for c in raw if c in ("\u0451", "\u0401")]

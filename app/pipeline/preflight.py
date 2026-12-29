@@ -1,10 +1,12 @@
-# -*- coding: utf-8 -*-
 """Технический контроль PDF (preflight), OCR страниц-сканов, PDF с пометками."""
+import re
 from collections import Counter
 
 import pymupdf
 
-from .common import safe_dpi
+from . import edits
+from .common import safe_dpi, yo
+from .numbers import UNIT
 
 
 def preflight(pdf_path, st, dump):
@@ -22,29 +24,79 @@ def _image_boxes(page):
         return []
 
 
+_PAGE_LABEL = re.compile(r"(?:(?:стр\.?|страница|page)\s*\d+|\d+\s*(?:из|/|of)\s*\d+)", re.IGNORECASE)
+_WORD = re.compile(r"[а-яё]{3,}|[a-z]{3,}", re.IGNORECASE)
+_MEASUREMENT = re.compile(rf"[+−-]?\d+(?:[.,]\d+)?\s*{UNIT}\.?")
+
+
+def _body_text(lines, height):
+    """Колонтитулы уже отделены extract.py. Номер иногда напечатан внутри основной области."""
+    parts = []
+    for row in lines:
+        text = row["text"].strip()
+        if _PAGE_LABEL.fullmatch(text):
+            continue
+        if text.isdecimal() and len(text) <= 4 and "y" in row:
+            y = row["y"] + row.get("height", 0) / 2
+            if y < .12 * height or y > .88 * height:
+                continue
+        parts.append(text)
+    return " ".join(parts)
+
+
+def has_text(page):
+    if page.get("ocr"):
+        return True
+    text = _body_text(page["lines"], page.get("page_height", 0))
+    if page.get("big_image"):
+        return len(text) >= 5
+    return bool(text) or any(s.strip() and not s.strip().isdecimal() and not _PAGE_LABEL.fullmatch(s.strip())
+                             for key in ("head", "foot") for s in page.get(key, []))
+
+
+def _readable_ocr(lines, height, original):
+    """Одиночные знаки на фотографии и распознанный номер страницы не подтверждают чтение скана."""
+    margins = {s.casefold().strip() for key in ("head", "foot") for s in original.get(key, [])}
+    body = [r for r in lines if .08 * height <= r["y"] + r["height"] / 2 <= .92 * height
+            and r["text"].casefold().strip() not in margins]
+    text = _body_text(body, height)
+    if _MEASUREMENT.fullmatch(text):
+        return True
+    chars = sum(c.isalnum() for c in text)
+    words = sum(len(word) for word in _WORD.findall(text))
+    if words >= 5 and words >= chars * .3:
+        return True
+    # Скан таблицы или длинного артикула может почти не содержать слов.
+    digits = sum(len(group) for group in re.findall(r"\d{2,}", text))
+    return digits >= 6 and digits >= chars * .3
+
+
 def _preflight(doc, st, dump):
     res = {"fonts_not_embedded": [], "low_dpi": [], "page_sizes": {}, "scans": [], "empty": dump.get("empty_pages", []),
            "placeholders": sorted({r["page"] for r in dump.get("placeholders", [])}), "items": [], "curves": []}
     sizes = Counter()
     fonts = {}
-    min_dpi = int(st.get("preflight_min_dpi") or 0)
+    technical = st.get("preflight_enabled", True)
+    min_dpi = int(st.get("preflight_min_dpi") or 0) if technical else 0
+    pages = {p["pdf_page"]: p for p in dump.get("lines", [])}
     for pno, page in enumerate(doc, 1):
         w, h = round(page.rect.width / 72 * 25.4), round(page.rect.height / 72 * 25.4)
         sizes[(w, h)] += 1
-        if st.get("preflight_fonts"):
+        if technical and st.get("preflight_fonts"):
             for f in page.get_fonts(full=True):
                 name, ext = f[3], f[1]
                 if not ext or ext == "n/a":
                     fonts.setdefault(name, []).append(pno)
-        txt = page.get_text().strip()
+        # Берём основной текст из того же разбора, который получат правила.
+        # В полном текстовом слое даже «Стр. 1» раньше отключало OCR.
+        txt = _body_text(pages[pno]["lines"], page.rect.height) if pno in pages else page.get_text().strip()
         imgs = page.get_images(full=True)
         boxes = _image_boxes(page) if imgs and ((len(txt) < 20) or min_dpi) else []
-        if len(txt) < 20 and imgs:
+        if len(txt) < 5 and (imgs or pages.get(pno, {}).get("big_image")):
             area = page.rect.width * page.rect.height
-            big = any(r.width * r.height > area * 0.6 for r, _, _ in boxes)
-            if big and len(txt) < 5:
+            if pages.get(pno, {}).get("big_image") or any(r.get_area() > area * .6 for r, _, _ in boxes):
                 res["scans"].append(pno)          # без текста: иллюстрация или скан — уточняет OCR
-        if len(txt) < 5 and not imgs:
+        if technical and len(txt) < 5 and not imgs:
             try:
                 curves = sum(1 for dr in page.get_drawings() if "f" in (dr.get("type") or "")
                              for it in dr["items"] if it[0] == "c")
@@ -63,7 +115,7 @@ def _preflight(doc, st, dump):
     res["page_sizes"] = {f"{w}×{h} мм": n for (w, h), n in sizes.most_common()}
     # сводка строками
     it = res["items"]
-    if len(sizes) > 1:
+    if technical and len(sizes) > 1:
         it.append("Размеры страниц различаются: " + ", ".join(f"{k} — {v} стр." for k, v in res["page_sizes"].items()))
     for f in res["fonts_not_embedded"]:
         it.append(f"Шрифт «{f['font']}» не встроен (стр. {', '.join(map(str, f['pages']))})")
@@ -75,7 +127,7 @@ def _preflight(doc, st, dump):
         it.append("Текст переведен в кривые (нет текстового слоя, страница не проверялась): стр. "
                   + ", ".join(map(str, res["curves"][:30])))
     if res["scans"]:
-        it.append("Страницы без текстового слоя (изображение во всю страницу): " + ", ".join(map(str, res["scans"])))
+        it.append("Крупное изображение без основного текста на стр. " + ", ".join(map(str, res["scans"])))
     return res
 
 
@@ -87,36 +139,68 @@ def ocr_pages(pdf_path, pages, dump, log):
         return _ocr_pages(doc, pages, dump, log)
 
 
+def _solid_marker(page, span):
+    """Tesseract иногда принимает черный квадрат в начале пункта за «и» или «Ш».
+    Проверяем заполнение самого знака, чтобы не принимать за маркер обычный союз."""
+    rect = pymupdf.Rect(span["bbox"])
+    if page.rotation or rect.is_empty or rect.width > 35 or rect.height > 60:
+        return False
+    try:
+        icon = page.get_pixmap(clip=rect, dpi=216, colorspace=pymupdf.csGRAY)
+    except (RuntimeError, ValueError):
+        return False
+    points = [divmod(i, icon.stride) for i, v in enumerate(icon.samples) if v < 130]
+    if not points:
+        return False
+    ys, xs = zip(*points)
+    h, w = max(ys) - min(ys) + 1, max(xs) - min(xs) + 1
+    return min(w, h) >= 4 and .75 <= w / h <= 1.35 and len(points) >= .70 * w * h
+
+
 def _ocr_pages(doc, pages, dump, log):
-    done = []
+    done, skipped, failed = [], [], []
+    by_page = {p["pdf_page"]: p for p in dump["lines"]}
+    dump["ocr"] = {"done": done, "skipped": skipped, "failed": failed}
     for pno in pages:
         try:
-            dpi = safe_dpi(doc[pno - 1], 300)
-        except ValueError as e:                        # страница огромного размера — пропускается, остальные — нет
-            log(f"OCR: стр. {pno} пропущена ({e})")
-            continue
-        try:
-            tp = doc[pno - 1].get_textpage_ocr(language="rus+eng", dpi=dpi, full=True)
-            d = doc[pno - 1].get_text("dict", textpage=tp)
+            # TextPage хранит слабую ссылку на Page. Объект должен жить до конца извлечения.
+            page = doc[pno - 1]
+            dpi = safe_dpi(page, 300)
+            tp = page.get_textpage_ocr(language="rus+eng", dpi=dpi, full=True)
+            d = page.get_text("dict", textpage=tp)
+        except MemoryError:
+            raise
         except Exception as e:  # noqa
-            log(f"OCR недоступен ({e}); страницы-сканы не распознаны")
-            return done
+            log(f"OCR: стр. {pno} не распознана ({e})")
+            failed.append(pno)
+            continue
         lines = []
         for bi, b in enumerate(d["blocks"]):
             bl = b.get("lines", [])
             for li, ln in enumerate(bl):
                 t = "".join(s["text"] for s in ln["spans"]).rstrip()
                 if t.strip():
-                    lines.append({"block": bi, "line": li, "y": round(ln["bbox"][1], 1), "text": t,
+                    x, y, right, bottom = ln["bbox"]
+                    lines.append({"block": bi, "line": li, "y": round(y, 1), "text": t,
+                                  "x": round(x, 1), "right": round(right, 1), "height": round(bottom - y, 1),
                                   "last": li == len(bl) - 1})
-        words = [w for ln in lines for w in ln["text"].split() if len(w) >= 3 and w.isalpha()]
-        if len(words) < 15:
-            log(f"OCR: на стр. {pno} текста почти нет — это иллюстрация, а не скан")
+                    # В скане нет текстового слоя для поиска при пересборке. Для стыков
+                    # строк сохраняем только два крайних слова, а не весь слой OCR.
+                    words = [sp for sp in ln["spans"] if sp["text"].strip()]
+                    for key, word in (("first_box", words[0]), ("last_box", words[-1])):
+                        if len(word["text"].split()) == 1:
+                            lines[-1][key] = [round(v, 1) for v in word["bbox"]]
+                    if (len(t) == 1 or t[1].isspace()) and t[0].isalpha():
+                        first = ln["spans"][0]
+                        if len(first["text"].strip()) == 1 and _solid_marker(page, first):
+                            lines[-1]["bullet"] = True
+        p = by_page[pno]
+        if not _readable_ocr(lines, page.rect.height, p):
+            log(f"OCR: на стр. {pno} читаемый текст не найден")
+            skipped.append(pno)
             continue
-        for p in dump["lines"]:
-            if p["pdf_page"] == pno:
-                p["lines"] = lines
-                p["ocr"] = True
+        p["lines"] = lines
+        p["ocr"] = True
         done.append(pno)
     return done
 
@@ -132,40 +216,149 @@ def annotate(pdf_path, findings, out_path):
         return _annotate(doc, findings, out_path)
 
 
-def _annotate(doc, findings, out_path):
-    placed = 0
-    cur = {"no": None, "page": None, "tp": None}      # текстовый слой — один на страницу и только текущей страницы
-    for i, f in enumerate(findings, 1):               # (замечания отсортированы по страницам)
+def _in_line(rect, line):
+    # Соседние строки могут иметь пересекающиеся рамки шрифта.
+    return line.contains(pymupdf.Point((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2))
+
+
+def _list_rects(page, tp, f):
+    anchors = f.get("anchors") or [f["anchor"]]
+    # В многострочном пункте слова из bad могут попасть на разные строки.
+    # Последний знак определяем по правому краю именно той строки, где найден пункт.
+    marks = page.search_for(f["src"][-1], textpage=tp)
+    result = []
+    for anchor in anchors:
+        line = pymupdf.Rect(anchor)
+        if line.is_empty:
+            continue
+        best = max((r for r in marks if _in_line(r, line)), key=lambda r: r.x1, default=None)
+        if best and abs(best.x1 - line.x1) < .6 * line.height:
+            result.append(best)
+        else:
+            # На скане нет текстового слоя. Координаты дал OCR.
+            result.append(pymupdf.Rect(max(line.x0, line.x1 - .55 * line.height), line.y0, line.x1, line.y1))
+    return result
+
+
+def _edit_rects(cur, f, anchor):
+    """Возвращаем координаты из исходной цитаты даже при повторе одного значения в строке."""
+    ops = edits.plan(f)
+    if not ops:
+        return []
+    if "lines" not in cur:
+        raw = cur["tp"].extractRAWDICT()
+        cur["lines"] = [ln for block in raw["blocks"] for ln in block.get("lines", [])]
+    src = f["src"].replace(" ", " ")
+    result = []
+    for line in cur["lines"]:
+        if not _in_line(pymupdf.Rect(line["bbox"]), anchor):
+            continue
+        chars = [c for span in line["spans"] for c in span["chars"]]
+        text = yo("".join(c["c"] for c in chars)).replace(" ", " ")
+        pos = text.find(src)
+        if pos < 0 or len(text) != len(chars):
+            continue
+        if result or text.find(src, pos + 1) >= 0:
+            return []
+        for op in ops:
+            a = pos + op["start"]
+            rect = pymupdf.Rect()
+            for c in chars[a:a + len(op["old"])]:
+                rect.include_rect(c["bbox"])
+            if not rect.is_empty:
+                result.append(rect)
+    return result
+
+
+def _break_rects(cur, f):
+    """Обе части переноса ищем у соответствующих краёв строк, включая повторные ссылки."""
+    rects = [pymupdf.Rect(box) for box in f.get("break_boxes") or [] if not pymupdf.Rect(box).is_empty]
+    for part in f.get("break_parts") or []:
+        line = pymupdf.Rect(part["box"])
+        if line.is_empty:
+            continue
+        # Стандартный поиск склеит слово на стыке строк и потеряет сам дефис.
+        if "physical" not in cur:
+            cur["physical"] = cur["page"].get_textpage(flags=SEARCH_FLAGS & ~pymupdf.TEXT_DEHYPHENATE)
+        hits = cur["page"].search_for(part["text"].replace(" ", " "), textpage=cur["physical"])
+        within = (r for r in hits if _in_line(r, line))
+        best = (max(within, key=lambda r: r.x1, default=None) if part["end"]
+                else min(within, key=lambda r: r.x0, default=None))
+        if best:
+            rects.append(best)
+    return rects
+
+
+def _rects(cur, f):
+    page, tp = cur["page"], cur["tp"]
+    if f.get("break_boxes") or f.get("break_parts"):
+        return _break_rects(cur, f)
+    if f.get("rule") == "list_end" and (f.get("anchor") or f.get("anchors")):
+        return _list_rects(page, tp, f)
+    anchor = pymupdf.Rect(f["anchor"]) if f.get("anchor") else None
+    if anchor:
+        rects = _edit_rects(cur, f, anchor)
+        if rects:
+            return rects
+    parts = [p.strip() for p in str(f.get("bad", "")).split(" … ")]
+    needles = [p for p in parts if p and p not in {"—", "-", "–"}]
+    needles.append(f["src"])
+    for nd in needles:
+        rects = page.search_for(nd.replace(" ", " "), textpage=tp)
+        if not rects and len(nd) > 40 and not anchor:
+            rects = page.search_for(nd[:40], textpage=tp)
+        if anchor:
+            rects = [r for r in rects if _in_line(r, anchor)]
+            if len(rects) != 1:
+                continue
+        if f.get("rule") == "list_end" and len(rects) > 1:
+            # Старые задания без координат. При неоднозначности оставляем примечание.
+            continue
+        # У старых проверок нет координат стыка. Не отмечаем одно целое
+        # обозначение или сразу несколько его вхождений по всей странице.
+        if (f.get("rule") in ("line_break", "designation_break") and
+                (len(rects) != 2 or abs(rects[0].y0 - rects[1].y0) < .35 * rects[0].height)):
+            continue
+        if rects:
+            return rects[:4]
+    return []
+
+
+def _locations(findings):
+    # Одна строка отчета может описывать несколько страниц. Номер примечания общий.
+    for i, f in enumerate(findings, 1):
         if f.get("status") == "rejected":
             continue
+        for other in [f, *f.get("occurrences", [])]:
+            item = {**f, "anchors": None, "break_boxes": None, "break_parts": None, "break_tail": None, **other}
+            if f.get("edited"):
+                item["fix"] = f["fix"]
+            yield i, item
+            if item.get("break_tail"):
+                yield i, {**item, "break_boxes": None, "break_parts": None, **item["break_tail"]}
+
+
+def _annotate(doc, findings, out_path):
+    placed = set()
+    cur = {"no": None}
+    for i, f in sorted(_locations(findings), key=lambda pair: pair[1]["page"]):
         if not 0 < f["page"] <= doc.page_count:
             continue
         if cur["no"] != f["page"]:
             pg = doc[f["page"] - 1]
-            cur.update(no=f["page"], page=pg, tp=pg.get_textpage(flags=SEARCH_FLAGS))
-        page, tp = cur["page"], cur["tp"]
-        needles = []
-        for part in [p.strip() for p in str(f.get("bad", "")).split(" … ")]:
-            if part and part not in {"—", "-", "–"}:
-                needles.append(part)
-        needles.append(f["src"])
-        rects = []
-        for nd in needles:
-            rects = page.search_for(nd.replace("\xa0", " "), quads=False, textpage=tp)
-            if not rects and len(nd) > 40:
-                rects = page.search_for(nd[:40], textpage=tp)
-            if rects:
-                break
+            cur = {"no": f["page"], "page": pg, "tp": pg.get_textpage(flags=SEARCH_FLAGS)}
+        page = cur["page"]
+        rects = _rects(cur, f)
         text = (f"№ {i}. {f['type']}\nКак правильно: {f['fix']}\n{f['note']}").replace(" ", " ")
         if rects:
-            an = page.add_highlight_annot(rects[:4])
+            an = page.add_highlight_annot(rects)
             an.set_colors(stroke=(1, 0.85, 0) if f["type"] != "Требует проверки автором" else (0.55, 0.8, 1))
             an.set_info(title=f"Корректор, № {i}", content=text)
             an.update()
-            placed += 1
+            placed.add(i)
         else:
             an = page.add_text_annot(pymupdf.Point(20, 20 + (i % 30) * 14), text)
             an.set_info(title=f"Корректор, № {i}")
             an.update()
     doc.save(out_path, garbage=3, deflate=True)
-    return placed
+    return len(placed)

@@ -1,6 +1,6 @@
-# -*- coding: utf-8 -*-
 """Документы Word / LibreOffice → PDF через LibreOffice (soffice --headless)."""
 import glob
+import hashlib
 import os
 import shutil
 import signal
@@ -32,10 +32,37 @@ def is_office(name, data=None):
 
 
 def find_source(job_dir):
-    for p in sorted(glob.glob(os.path.join(job_dir, "source.*"))):
-        if p.lower().endswith(OFFICE_EXT):
+    """Только канонические имена загрузки. В старых заданиях рядом лежат отчеты source.*.docx."""
+    for ext in OFFICE_EXT:
+        p = os.path.join(job_dir, "source" + ext)
+        if os.path.isfile(p) and not os.path.islink(p):
             return p
     return None
+
+
+def checked_source(job_dir, job):
+    """Проверить исходник по записи загрузки. Старые задания не содержат контрольной суммы."""
+    name = job.get("source_name") or ""
+    if name:
+        if name not in {"source" + ext for ext in (*OFFICE_EXT, ".pdf")}:
+            raise RuntimeError("Некорректное имя исходного файла")
+        path = os.path.join(job_dir, name)
+    else:
+        filename = (job.get("filename") or "").lower()
+        path = None if filename.endswith(".pdf") else find_source(job_dir)
+        if not path and filename.endswith(OFFICE_EXT):
+            raise RuntimeError("Исходный файл Word не найден")
+        path = path or os.path.join(job_dir, "source.pdf")
+    if not os.path.isfile(path) or os.path.islink(path):
+        raise RuntimeError("Исходный файл не найден")
+    if job.get("source_sha256"):
+        digest = hashlib.sha256()
+        with open(path, "rb") as src:
+            for block in iter(lambda: src.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != job["source_sha256"]:
+            raise RuntimeError("Исходный файл изменен: контрольная сумма не совпадает с загрузкой")
+    return os.path.abspath(path)
 
 
 def to_pdf(src, dst, timeout=240):

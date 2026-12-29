@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Правила: превращают текст страниц и кандидатов extract.py в готовые замечания.
 
 Каждое правило выдает «попадания» (hit): страница, строка, ошибочный фрагмент и исправление.
@@ -8,25 +7,54 @@
 import re
 from collections import defaultdict
 
-from .common import (AUTHOR, CYR2LAT, LAT2CYR, kind, norm, page_list, plural, window, yo)
+from . import edits
+from .common import (
+    AUTHOR,
+    CYR2LAT,
+    LAT2CYR,
+    kind,
+    norm,
+    page_list,
+    plural,
+    window,
+    window_at,
+    yo,
+)
+from .numbers import UNIT as _UNIT
 
 NB = " "
-STD = re.compile(r"(ГОСТ|СП|СНиП|ТУ|ФЗ|ISO|IEC|МЭК|EN|DIN|№|ТР)\s*[\w.]*$")
+_FACTOR = r"\d+(?:[.,]\d+)?"
+_TIMES = r"\s*[хx×*]\s*"
+_ARTICLE_LABEL = re.compile(r"\b(?:артикул|арт\.|код)\s*[:№]?\s*$", re.IGNORECASE)
+_DIMENSIONS = re.compile(
+    rf"(?<![\w.*#-])(?<!\d,){_FACTOR}(?:{_TIMES}{_FACTOR})+"
+    rf"(?![.,]\d)(?=\s*(?P<unit>{_UNIT}|mm|cm|m)(?!\w)|[^\w*#-]|$)"
+)
+# Кавычка после величины (например G 1/2") не открывает цитату.
+_QUOTED = r'(?<![\d½¼¾])"(?!\s)([^"\n]{1,40})"'
+STD = re.compile(r"(?:\b(?:ГОСТ|ОСТ|СТО|СП|СНиП|ТУ|ФЗ|ISO|IEC|МЭК|EN|DIN|ТР)|№)"
+                 r"(?:\s+[А-ЯЁA-Z]{1,8}){0,2}\s*[\w.]*$")
 
 
 class Hit(dict):
     pass
 
 
-def hit(rule, page, line, bad, good, type_, note, group=None, token=None, zone="body", clause=None):
-    return Hit(rule=rule, page=page, line=line, bad=bad, good=good, type=type_, note=note,
-               group=group if group is not None else rule, token=token or bad, zone=zone, clause=clause)
+def hit(rule, page, line, bad, good, type_, note, group=None, token=None, zone="body", clause=None,
+        start=None, row=None):
+    h = Hit(rule=rule, page=page, line=line, bad=bad, good=good, type=type_, note=note,
+            group=group if group is not None else rule, token=token or bad, zone=zone, clause=clause)
+    if start is not None:
+        h["start"] = start
+    if row and all(k in row for k in ("x", "y", "right", "height")):
+        h["anchor"] = [row["x"], row["y"], row["right"], row["y"] + row["height"]]
+    return h
 
 
 def each_line(idx):
     for page, p in idx.pages.items():
         for zone, _, ln in p["items"]:
-            yield page, zone, ln["text"]
+            yield page, zone, ln
 
 
 # ------------------------------------------------------------------ типографика
@@ -35,7 +63,8 @@ def rule_regex(idx, rule, rx, repl, type_, note, cond=None, group_by_bad=False, 
     не перебирает длинные строки впустую)."""
     out = []
     rx = re.compile(rx)
-    for page, zone, text in each_line(idx):
+    for page, zone, row in each_line(idx):
+        text = row["text"]
         if need and not any(c in text for c in need):
             continue
         for m in rx.finditer(text):
@@ -45,15 +74,44 @@ def rule_regex(idx, rule, rx, repl, type_, note, cond=None, group_by_bad=False, 
             good = m.expand(repl) if isinstance(repl, str) else repl(m)
             if good == bad:
                 continue
-            out.append(hit(rule, page, text, bad, good, type_, note, zone=zone,
+            out.append(hit(rule, page, text, bad, good, type_, note, zone=zone, start=m.start(), row=row,
                            group=(rule, bad) if group_by_bad else rule))
     return out
 
 
 def range_cond(m, text):
     a, b = (float(x.replace(",", ".")) for x in m.groups())
-    before = text[max(0, m.start() - 14):m.start()]
+    before = text[max(0, m.start() - 32):m.start()]
     return a < b and not STD.search(before) and not re.search(r"[A-Za-z]\s*$", before)
+
+
+def _dimensions(idx, st):
+    """Артикулы и сервисные коды не являются размерами. Единица относится ко всей цепочке."""
+    out = []
+    comma = st.get("decimal_separator", "comma") == "comma"
+    for page, zone, row in each_line(idx):
+        text = row["text"]
+        if not any(c in text for c in "хx×*"):
+            continue
+        for m in _DIMENSIONS.finditer(text):
+            if _ARTICLE_LABEL.search(text, max(0, m.start() - 40), m.start()):
+                continue
+            good = m[0]
+            notes = []
+            if st.get("typo_times"):
+                good = re.sub(_TIMES, " × ", good)
+                if good != m[0]:
+                    notes.append("Знак умножения × отбивается пробелами (п. 5.7, 5.8).")
+            rule = "times" if notes else "decimal"
+            if m["unit"]:
+                decimal = good.replace(".", ",") if comma else good.replace(",", ".")
+                if decimal != good:
+                    notes.append("Десятичный разделитель во всех размерах должен соответствовать настройке документа.")
+                    good = decimal
+            if notes:
+                out.append(hit(rule, page, text, m[0], good, "Типографика", " ".join(notes),
+                               zone=zone, start=m.start(), row=row))
+    return out
 
 
 def typography(idx, st):
@@ -68,42 +126,49 @@ def typography(idx, st):
         H += rule_regex(idx, "dot", r"(?<![а-яё])([а-яё]{3,})\.([А-ЯЁа-яё]{3,})", r"\1. \2", "Типографика",
                         "После точки пропущен пробел.", need=".")
     if st.get("typo_digit_word"):
-        H += rule_regex(idx, "digitword", r"(?<![\w])(\d+[A-Z]?)([а-яё]{3,})", r"\1 \2", "Типографика",
-                        "Пропущен пробел между обозначением (числом) и следующим словом.")
+        H += rule_regex(idx, "digitword", r"(?<!\w)(\d+[A-Z]?)([а-яё]{3,})", r"\1 \2", "Типографика",
+                        "Пропущен пробел между обозначением (числом) и следующим словом.",
+                        cond=lambda m, _: not (st.get("typo_unit") and re.fullmatch(_UNIT, m[2]) and m[1].isdigit()))
     if st.get("typo_double_space"):
         H += rule_regex(idx, "dspace", r"([^\s=])[  ]{2,}([^\s=])", r"\1 \2", "Типографика",
                         "Двойной пробел между словами.")
     if st.get("typo_degree"):
         H += rule_regex(idx, "degree", r"(\d)?(\s*)[\u02da\u00ba](?:\s*([CС])(?![\wА-яЁё]))?",
-                        lambda m: ((m.group(1) + " " if m.group(1) else m.group(2)) + "\u00b0" + m.group(3)) if m.group(3)
+                        lambda m: ((m.group(1) + NB if m.group(1) else m.group(2)) + "\u00b0" + m.group(3)) if m.group(3)
                         else (m.group(1) or "") + m.group(2) + "\u00b0",
                         "Типографика", "Вместо знака градуса ° (U+00B0) стоит кольцо ˚ или индикатор º; "
                                        "между числом и «°С» нужен пробел (п. 5.3).", need="\u02da\u00ba")
     if st.get("typo_quotes"):
         if st.get("quote_style", "ru") == "ru":
-            H += rule_regex(idx, "quotes", r'"([^"\n]{1,40})"', r"«\1»", "Типографика",
+            H += rule_regex(idx, "quotes", _QUOTED, r"«\1»", "Типографика",
                             "Прямые кавычки вместо «елочек»; внутренние кавычки — „лапки“.", need='"')
         else:                                          # английские кавычки (для англоязычных документов)
-            H += rule_regex(idx, "quotes", r'"([^"\n]{1,40})"|«([^«»\n]{1,40})»',
+            H += rule_regex(idx, "quotes", _QUOTED + r"|«([^«»\n]{1,40})»",
                             lambda m: "\u201c" + (m.group(1) or m.group(2)) + "\u201d", "Типографика",
                             "В документе приняты английские кавычки “…” (настройка «Кавычки»).")
     if st.get("typo_inch"):
         H += rule_regex(idx, "inch", r"(\d|½|¼|¾)\s*(?:''|’’)", r"\1″", "Типографика",
                         "Знак дюйма — двойной штрих ″ (U+2033), а не два апострофа.", need="'’")
+        # Только явно обозначенная трубная резьба. Число в конце настоящей цитаты
+        # («Модель 2») само по себе не доказывает, что речь идет о дюймах.
+        threads = rule_regex(idx, "inch", r'(?<![\w"])(G\s*(?:\d+\s+)?(?:\d+(?:/\d+)?|[½¼¾]))\s*"',
+                             r"\1″", "Типографика", "В обозначении резьбы знак дюйма набирают двойным штрихом ″.",
+                             cond=lambda m, t: not re.search(r'(?<![\d½¼¾])"(?!\s)[^"]*$',
+                                                             t[max(0, m.start() - 42):m.start()]), need='"')
+        # OCR обычно передаёт ″ и " одним и тем же символом, доказательства ошибки нет.
+        H.extend(h for h in threads if not idx.pages[h["page"]].get("ocr"))
     if st.get("typo_equals"):
         H += rule_regex(idx, "equals", r"(?<![\wА-яЁё])[\wА-яЁё]+\s?=\s?[\wА-яЁё]+",
                         lambda m: re.sub(r"\s*=\s*", " = ", m.group(0)), "Типографика",
                         "Знак «=» отбивается пробелами с обеих сторон (п. 5.7).",
                         cond=lambda m, t: " = " not in m.group(0), need="=")
     if st.get("typo_unit"):
-        H += rule_regex(idx, "unit", r"(?<![\w.])(\d+(?:,\d+)?)(мм|см|мкм|МПа|бар|кг|м³|°С|°C|кВт|шт|Вт|Гц|л|В|м)(?![\wА-яЁё])",
-                        r"\1 \2", "Типографика",
+        # «20x30мм» — последняя величина начинается после буквы, обозначающей умножение.
+        H += rule_regex(idx, "unit", rf"(?:(?<![\w.])|(?<=\d[xх]))({_FACTOR})({_UNIT})(?!\w)",
+                        r"\1" + NB + r"\2", "Типографика",
                         "Между числом и единицей измерения нужен неразрывный пробел (п. 5.3, ГОСТ 8.417).")
-    if st.get("typo_times"):
-        H += rule_regex(idx, "times", r"(\d)\s*[хx×]\s*(\d)", r"\1 × \2", "Типографика",
-                        "Знак умножения — «×», отбивается пробелами; кириллическая «х» и латинская «x» "
-                        "вместо него недопустимы (п. 5.7, 5.8).",
-                        cond=lambda m, t: m.group(0) != m.group(1) + " × " + m.group(2), need="хx×")
+    dimensions = _dimensions(idx, st)
+    H += dimensions
     if st.get("typo_mwc"):
         H += rule_regex(idx, "mwc", r"м\.\s?вод\.?\s?ст\.?", "м вод. ст.", "Типографика",
                         "Единица записывается «м вод. ст.»: после «м» точка не ставится.",
@@ -125,12 +190,18 @@ def typography(idx, st):
                         "Единообразие", "Числа от пяти знаков разбиваются на разряды неразрывным пробелом (12 000).",
                         cond=lambda m, t: len(m.group(1) + m.group(2)) >= 5)
     # десятичный разделитель
+    ends = {(h["line"], h["start"] + len(h["bad"])) for h in dimensions}
+
+    def standalone(m, text):
+        return (text, m.end()) not in ends
+
     if st.get("decimal_separator", "comma") == "comma":
         H += rule_regex(idx, "decimal", r"(?<![\d.])(\d+)\.(\d{1,3})(?=\s?(?:(?:мм|см|м|кг|кВт|Вт|бар|МПа|л)(?![\wА-яЁё])|%|°))",
-                        r"\1,\2", "Типографика", "В русском тексте десятичный разделитель — запятая.")
+                        r"\1,\2", "Типографика", "В русском тексте десятичный разделитель — запятая.", cond=standalone)
     else:                                              # точка (англоязычные документы)
         H += rule_regex(idx, "decimal", r"(?<![\d,])(\d+),(\d{1,3})(?=\s?(?:(?:mm|cm|m|kg|kW|W|bar|MPa|l|мм|см|м|кг|кВт|Вт|бар|МПа|л)(?![\wА-яЁё])|%|°))",
-                        r"\1.\2", "Типографика", "В документе принята точка как десятичный разделитель (настройка).")
+                        r"\1.\2", "Типографика", "В документе принята точка как десятичный разделитель (настройка).",
+                        cond=standalone)
     # стандарты
     if st.get("check_standards"):
         H += rule_regex(idx, "std", r"\b(СП|ГОСТ|СНиП)(-|)(\d)", r"\1 \3", "Типографика",
@@ -170,7 +241,8 @@ def hanging(idx, dump, st):
             continue
         line = None
         for ln in idx.pages.get(page, {}).get("lines", []):
-            if ln["block"] == d["block"] and ln["text"].rstrip().strip('.,;:!?»"').endswith(tail):
+            if (ln["block"] == d["block"]
+                    and norm(ln["text"].rstrip().strip('.,;:!?»"')).endswith(norm(tail))):
                 line = ln
                 break
         nxt = idx.next_line(page, line) if line else None
@@ -180,7 +252,8 @@ def hanging(idx, dump, st):
             continue
         words = line["text"].split()
         first = nxt["text"].split()[0] if nxt["text"].split() else ""
-        lead = " ".join(words[-4:])
+        # Выбираем те же четыре слова, сохраняя исходные пробелы внутри цитаты.
+        lead = line["text"][list(re.finditer(r"\S+", line["text"]))[-4:][0].start():].rstrip()
         src = lead + " " + first
         fix = lead + NB + first
         H.append(hit("hanging", page, src, lead + " " + first, fix, "Типографика",
@@ -188,7 +261,7 @@ def hanging(idx, dump, st):
                      f"«{last}» стоит в конце строки и оторван от следующего слова «{first.strip('.,;:')}». "
                      "Нужен неразрывный пробел.",
                      group=("hanging", page, src), token=key2))
-        H[-1]["exact"] = (src, last, fix, last + NB + first)
+        H[-1]["exact"] = (src, words[-1] + " " + first, fix, words[-1] + NB + first)
     return H, rej
 
 
@@ -277,38 +350,41 @@ def keep_case(src, good):
 def house(idx, st):
     H = []
     for right, wrong in parse_pairs(st.get("glossary")):
-        rx = re.compile(r"(?<![\wА-яЁё-])" + re.escape(wrong) + r"(?![\wА-яЁё])", re.I)
-        for page, zone, text in each_line(idx):
+        rx = re.compile(r"(?<![\wА-яЁё-])" + re.escape(wrong) + r"(?![\wА-яЁё])", re.IGNORECASE)
+        for page, zone, row in each_line(idx):
+            text = row["text"]
             for m in rx.finditer(text):
                 H.append(hit("glossary", page, text, m.group(0), keep_case(m.group(0), right), "Единообразие",
                              f"По глоссарию компании пишется «{right}», вариант «{wrong}» не используется.",
-                             group=("glossary", wrong.lower()), zone=zone))
+                             group=("glossary", wrong.lower()), zone=zone, start=m.start(), row=row))
     for line in (st.get("forbidden_words") or "").splitlines():
         if not line.strip():
             continue
         word, _, repl = line.partition(":")
         word, repl = word.strip(), repl.strip()
-        rx = re.compile(r"(?<![\wА-яЁё])" + re.escape(word) + r"(?![\wА-яЁё])", re.I)
-        for page, zone, text in each_line(idx):
+        rx = re.compile(r"(?<![\wА-яЁё])" + re.escape(word) + r"(?![\wА-яЁё])", re.IGNORECASE)
+        for page, zone, row in each_line(idx):
+            text = row["text"]
             for m in rx.finditer(text):
                 if repl:
                     H.append(hit("forbidden", page, text, m.group(0), keep_case(m.group(0), repl), "Стилистика",
                                  f"«{word}» — запрещенное в документах компании слово; принято «{repl}».",
-                                 group=("forbidden", word.lower()), zone=zone))
+                                 group=("forbidden", word.lower()), zone=zone, start=m.start(), row=row))
                 else:
                     H.append(hit("forbidden", page, text, m.group(0), None, AUTHOR,
                                  f"«{word}» — запрещенное в документах компании слово.",
-                                 group=("forbidden", word.lower()), zone=zone))
+                                 group=("forbidden", word.lower()), zone=zone, start=m.start(), row=row))
     for brand in (st.get("brand_case") or "").split():
-        rx = re.compile(r"(?<![\wА-яЁё])" + re.escape(brand) + r"(?![\wА-яЁё])", re.I)
-        for page, zone, text in each_line(idx):
+        rx = re.compile(r"(?<![\wА-яЁё])" + re.escape(brand) + r"(?![\wА-яЁё])", re.IGNORECASE)
+        for page, zone, row in each_line(idx):
+            text = row["text"]
             if text.upper() == text and len(text) > 12:       # заголовок прописными — не отмечаем
                 continue
             for m in rx.finditer(text):
                 if m.group(0) != brand:
                     H.append(hit("brand", page, text, m.group(0), brand, "Единообразие",
                                  f"Название пишется «{brand}» (эталон написания брендов и серий).",
-                                 group=("brand", m.group(0)), zone=zone))
+                                 group=("brand", m.group(0)), zone=zone, start=m.start(), row=row))
     return H
 
 
@@ -330,22 +406,23 @@ def phones(idx, st):
     if not st.get("check_phone_format"):
         return []
     found = []
-    for page, zone, text in each_line(idx):
+    for page, zone, row in each_line(idx):
+        text = row["text"]
         for m in PHONE.finditer(text):
-            found.append((page, zone, text, m.group(0)))
+            found.append((page, zone, row, m.group(0), m.start()))
     br = [f for f in found if "(" in f[3]]
     nb = [f for f in found if "(" not in f[3]]
     if not br or not nb:
         return []
     minority = br if len(br) < len(nb) else nb
     H = []
-    for page, zone, text, ph in minority:
+    for page, zone, row, ph, start in minority:
         digits = re.sub(r"\D", "", ph)
         good = (f"+7 {digits[1:4]} {digits[4:7]} {digits[7:9]} {digits[9:11]}" if minority is br
                 else f"+7 ({digits[1:4]}) {digits[4:7]} {digits[7:9]} {digits[9:11]}")
-        H.append(hit("phone", page, text, ph, good, "Единообразие",
+        H.append(hit("phone", page, row["text"], ph, good, "Единообразие",
                      "Телефоны в документе записаны по-разному: с кодом в скобках и без; нужен один формат.",
-                     group=("phone", ph), zone=zone))
+                     group=("phone", ph), zone=zone, start=start, row=row))
     return H
 
 
@@ -411,7 +488,7 @@ def data_checks(idx, dump, st):
 # ------------------------------------------------------------------ рисунки и таблицы
 CAPTION = re.compile(r"^\s*(Рис(?:\.|унок)|Табл(?:\.|ица))\s*(\d{1,3}(?:\.\d{1,3})?)(?=$|[\s.:—–-])")
 FIGREF = re.compile(r"(?<![\w])(рис(?:\.|ун(?:ок|ке|ка|ку|ком))|табл(?:\.|иц(?:а|е|у|ы|ей)))\s*(\d{1,3}(?:\.\d{1,3})?)(?![\d]|\.\d)",
-                    re.I)
+                    re.IGNORECASE)
 FIG_KIND = {"р": ("fig", "рисунок", "рисунка"), "т": ("tab", "таблица", "таблицы")}
 
 
@@ -489,31 +566,65 @@ def figures(idx, st):
 
 
 # ------------------------------------------------------------------ сборка замечаний
+_BREAK_LOCATION = ("break_boxes", "break_parts", "break_tail")
+
+
 def to_finding(h):
     """Попадание → строка отчета (цитата дословно из строки, исправление — та же цитата)."""
+    result = {"page": h["page"], "clause": h.get("clause") or ("колонтитул" if h["zone"] != "body" else "текст"),
+                  "type": h["type"], "note": yo(h["note"]), "rule": h["rule"]}
+    for key in ("anchor", "manual", "marker", *_BREAK_LOCATION):
+        if h.get(key):
+            result[key] = h[key]
     if h.get("exact"):
         src, bad, fix, good = (yo(x) for x in h["exact"])
-        return dict(page=h["page"], clause=h.get("clause") or "текст", type=h["type"], src=src, bad=bad,
-                    fix=fix, good=good, note=yo(h["note"]), rule=h["rule"])
+        result.update(src=src, bad=bad, fix=fix, good=good, source_quote=h["exact"][0])
+        if h["rule"] in ("list_end", "hanging") and src.endswith(bad):
+            # В отчете видны последние слова пункта. В самом макете меняется только знак.
+            if h["rule"] == "list_end":
+                ops = [{"start": len(src) - 1, "old": src[-1], "new": fix[-1]}]
+            else:
+                ops = [{"start": len(src) - len(bad), "old": bad, "new": good}]
+            if edits.apply(src, ops) == fix:
+                result["edits"] = ops
+                if h["rule"] != "list_end":
+                    result["bad"], result["good"] = edits.markers(src, fix, ops)
+        return result
     line = yo(h["line"])
     bad = yo(h["bad"])
-    src = window(line, bad)
-    if bad not in src:
-        src = bad
-    h["note"] = yo(h["note"])
+    if "start" in h:
+        src, offset = window_at(line, bad, h["start"])
+        if offset < 0:
+            return None
+    else:
+        src = window(line, bad)
+        if bad not in src:
+            src = bad
+        offset = src.find(bad)
+    # В отчете по правилу № 25 «ё» заменяется на «е». Для Word и макета нужен оригинал.
+    start = h.get("start", line.find(bad)) - offset
+    quote = h["line"][start:start + len(src)]
+    if start >= 0 and yo(quote) == src:
+        result["source_quote"] = quote
     if h["good"] is None or h["type"] == AUTHOR:
-        return dict(page=h["page"], clause=h.get("clause") or ("колонтитул" if h["zone"] != "body" else "текст"),
-                    type=AUTHOR, src=src, bad=bad, fix="—", good="—", note=h["note"], rule=h["rule"])
+        result.update(type=AUTHOR, src=src, bad=bad, fix="—", good="—")
+        return result
     good = yo(h["good"])
-    h["note"] = yo(h["note"])
-    fix = src.replace(bad, good, 1)
+    fix = src[:offset] + good + src[offset + len(bad):]
     if fix == src:
         return None
+    if "start" in h:
+        ops = [{"start": offset, "old": bad, "new": good}]
+        result["edits"] = ops
+        bad, good = edits.markers(src, fix, ops)
+    elif line.find(bad) < 0 or line.find(bad) != line.rfind(bad):
+        # Без позиции нельзя подтвердить, что выбрана нужная часть строки.
+        result["edits"] = []
     # маркеры не должны состоять только из тире (build.py считает их пустыми)
     if bad.strip() in {"-", "–", "—"} or good.strip() in {"-", "–", "—"}:
         bad, good = src, fix
-    return dict(page=h["page"], clause=h.get("clause") or ("колонтитул" if h["zone"] != "body" else "текст"),
-                type=h["type"], src=src, bad=bad, fix=fix, good=good, note=h["note"], rule=h["rule"])
+    result.update(src=src, bad=bad, fix=fix, good=good)
+    return result
 
 
 def build_findings(hits, threshold):
@@ -522,7 +633,7 @@ def build_findings(hits, threshold):
         groups[h["group"]].append(h)
     # правило с одной группой на весь документ (типографика) группируется по правилу
     findings, rejected = [], []
-    for key, hs in groups.items():
+    for hs in groups.values():
         pages = sorted({h["page"] for h in hs})
         if len(hs) >= threshold and hs[0]["rule"] not in ("hanging", "table", "toc", "ref", "requisites"):
             f = to_finding(hs[0])
@@ -534,7 +645,16 @@ def build_findings(hits, threshold):
                          (f", например {', '.join('«' + e + '»' for e in examples)}." if len(examples) > 1 else "."))
             f["systemic"] = len(hs)
             findings.append(f)
+            # В системной строке показываем один пример, но исправляем все совпадения в этой цитате.
+            ops = edits.plan(f)
+            offset = hs[0]["start"] - ops[0]["start"] if "start" in hs[0] and ops else None
             for h in hs[1:]:
+                if (offset is not None and "start" in h and h["page"] == f["page"]
+                        and h["line"] == hs[0]["line"] and h.get("anchor") == hs[0].get("anchor")
+                        and offset <= h["start"] and h["start"] + len(h["bad"]) <= offset + len(f["src"])):
+                    other = to_finding(dict(h, line=f.get("source_quote", f["src"]), start=h["start"] - offset))
+                    if other:
+                        merge_same_place(f, other)
                 rejected.append({"text": h["token"], "reason": f"учтено системной строкой, стр. {f['page']}"})
         else:
             for h in hs:
@@ -550,16 +670,22 @@ def merge_same_place(g, f):
         if f["note"] not in g["note"]:
             g["note"] += " " + f["note"]
         return True
-    if f["bad"] in g["fix"] and f["bad"] != f["good"]:
-        g["fix"] = g["fix"].replace(f["bad"], f["good"], 1)
-        g["bad"] = g["bad"] + " … " + f["bad"] if f["bad"] not in g["bad"] else g["bad"]
-        g["good"] = g["good"] + " … " + f["good"] if f["good"] not in g["good"] else g["good"]
-        if g["good"] not in g["fix"]:
-            g["good"] = f["good"]
-        if f["note"] not in g["note"]:
-            g["note"] += " " + f["note"]
-        return True
-    return False
+    ops = edits.combine(g, f)
+    if ops:
+        fix = edits.apply(g["src"], ops)
+        g["bad"], g["good"] = edits.markers(g["src"], fix, ops)
+    elif (f["bad"] and f["bad"] != f["good"] and f["bad"] in g["fix"]
+          and g["fix"].find(f["bad"]) == g["fix"].rfind(f["bad"]) and g["src"] == f["src"]
+          and g["src"].find(f["bad"]) == g["src"].rfind(f["bad"])):
+        # Для ручных замечаний сохраняем совместимую рекомендацию без автозамены.
+        fix = g["fix"].replace(f["bad"], f["good"], 1)
+        g["bad"], g["good"] = g["src"], fix
+    else:
+        return False
+    g.update(fix=fix, edits=ops)
+    if f["note"] not in g["note"]:
+        g["note"] += " " + f["note"]
+    return True
 
 
 def dedupe(findings):
@@ -567,12 +693,30 @@ def dedupe(findings):
     seen, out = {}, []
     for f in findings:
         k = norm(f["src"]).lower()
-        if k in seen and seen[k]["page"] == f["page"] and (f.get("rule") != seen[k].get("rule")
-                                                            or f.get("bad") not in seen[k].get("bad", "")):
-            if merge_same_place(seen[k], f):           # второй дефект в той же строке (в т. ч. то же правило)
+        if k in seen and f.get("manual"):
+            # Одинаковая строка может встретиться и в текстовом слое, и на скане.
+            seen[k].update(manual=True, edits=[])
+        if k in seen and seen[k]["page"] == f["page"]:
+            g = seen[k]
+            if (g.get("rule") == f.get("rule") == "list_end" and f.get("anchor") and g.get("anchor")
+                    and g["anchor"] != f["anchor"] and f["anchor"] not in g.get("anchors", [])):
+                g.setdefault("anchors", [g["anchor"]]).append(f["anchor"])
+            if (g.get("rule") != f.get("rule") or g["fix"] != f["fix"]) and merge_same_place(g, f):
                 continue
         if k in seen:
             g = seen[k]
+            repeated_break = (f.get("rule") in ("line_break", "designation_break")
+                              and any(f.get(key) != g.get(key) for key in _BREAK_LOCATION))
+            if (g.get("rule") == f.get("rule") and (f["page"] != g["page"] or repeated_break)
+                    and f.get("rule") in ("list_end", "line_break", "designation_break")):
+                occurrences = g.setdefault("occurrences", [])
+                for anchor in f.get("anchors") or [f.get("anchor")]:
+                    occurrence = {"page": f["page"], "anchor": anchor, "bad": f["bad"], "src": f["src"], "fix": f["fix"]}
+                    for key in _BREAK_LOCATION:
+                        if f.get(key):
+                            occurrence[key] = f[key]
+                    if occurrence not in occurrences:
+                        occurrences.append(occurrence)
             if f["page"] != g["page"] and "также стр." not in g["clause"] and "системно" not in g["clause"]:
                 g["clause"] += f" (также стр. {f['page']})"
             elif "также стр." in g["clause"] and f"стр. {f['page']}" not in g["clause"] and f["page"] != g["page"]:
@@ -580,6 +724,8 @@ def dedupe(findings):
             if f["note"] not in g["note"] and f.get("rule") != g.get("rule"):
                 g["note"] += " " + f["note"]
             continue
+        if f.get("type") != AUTHOR:
+            f["edits"] = edits.plan(f)
         seen[k] = f
         out.append(f)
     return out

@@ -8,18 +8,21 @@
       <h1 style="font-size:34px;margin-top:4px">{{ job.name }}</h1>
     </div>
     <div class="dl">
-      <a class="btn ghost small" href="/job/{{ job.id }}/file/source">Исходный PDF</a>
+      <a class="btn ghost small" href="/job/{{ job.id }}/file/source">Исходный файл</a>
       {% if job.status == 'done' %}<a class="btn ghost small" href="/analytics?job={{ job.id }}" title="Графики и показатели этого документа">Аналитика</a>{% endif %}
       {% if job.status == 'done' %}<a class="btn ghost small" href="/compare?job={{ job.id }}" title="Что исправлено по сравнению с другой версией">Сравнить версии</a>{% endif %}
-      {% if job.status == 'done' and st.bitrix_webhook and can('review') %}<button type="button" class="btn ghost small" onclick="testConn('/job/{{ job.id }}/bitrix', this)" title="Поставить автору задачу со ссылкой на отчет">Задача в Битрикс24</button><span class="muted small"></span>{% endif %}
+      {% if job.status == 'done' and st.bitrix_webhook and can('review') %}<button type="button" class="btn ghost small" onclick="testConn('/job/{{ job.id }}/bitrix?generation={{ job.generation }}', this)" title="Поставить автору задачу со ссылкой на отчет">Задача в Битрикс24</button><span class="muted small"></span>{% endif %}
 {% if can_stop %}
       {% if job.status in ('queued','running') %}
       <form method="post" action="/job/{{ job.id }}/cancel" onsubmit="return confirm('Остановить проверку? Выполненная часть работы не сохранится; документ можно будет проверить заново.')">
+        <input type="hidden" name="generation" value="{{ job.generation }}">
         <button class="btn danger small" id="stop-btn">Остановить</button></form>
       {% elif job.status != 'uploading' %}
       <form method="post" action="/job/{{ job.id }}/restart" onsubmit="return confirm('Проверить документ заново с текущими настройками? Ручные отметки будут потеряны.')">
+        <input type="hidden" name="generation" value="{{ job.generation }}">
         <button class="btn ghost small">Проверить заново</button></form>
       <form method="post" action="/job/{{ job.id }}/delete" onsubmit="return confirm('Удалить задание и все его файлы?')">
+        <input type="hidden" name="generation" value="{{ job.generation }}">
         <button class="btn danger small">Удалить</button></form>
       {% endif %}
       {% endif %}
@@ -45,8 +48,21 @@
 
   {% if state %}
   {% set v = state.verify %}
+  {% set editable = can('review') and job.wf_state not in ('approved','signed') %}
+  {% set dirty = job.revision != job.report_revision %}
+  {% if job.wf_state in ('approved','signed') %}
+    <p class="card">Отчет защищен от изменений. Для редактирования откройте документ заново в разделе согласования.</p>
+  {% endif %}
+  <p id="dirty-report" class="card" {{ '' if dirty else 'hidden' }}>Решения изменились. Показатели относятся к предыдущему отчету. При скачивании или согласовании отчет обновится.</p>
+  {% if state.coverage %}
+    {% if state.coverage.partial %}<p class="card"><strong>Проверка неполная.</strong>
+      {% if state.coverage.unread_pages %}Не удалось прочитать страницы {{ state.coverage.unread_pages|join(', ') }}.{% endif %}
+      {% for h in state.meta.header_lines if 'пропущен' in h|lower or 'ограничения' in h|lower or 'ии' in h|lower and 'страниц' in h|lower %}{{ h }} {% endfor %}
+    </p>{% endif %}
+    <p class="muted">Найдено {{ state.coverage.found }}, включено в отчет {{ state.coverage.included }}, исключено {{ state.coverage.excluded }}.</p>
+  {% endif %}
   <div class="kpis">
-    <div class="kpi"><b>{{ state.pages }}</b><span>страниц проверено</span></div>
+    <div class="kpi"><b>{{ state.coverage.checked_pages if state.coverage else state.pages }} / {{ state.pages }}</b><span>страниц с доступным текстом</span></div>
     <div class="kpi"><b id="k-count">{{ v.count }}</b><span>замечаний в отчете</span></div>
     <div class="kpi"><b>{{ state.findings|selectattr('type','equalto',AUTHOR)|list|length }}</b><span>требуют решения автора</span></div>
     <div class="kpi"><b id="k-verify" style="color:{{ '#0f8a4b' if v.ok else '#c00000' }}">{{ v.passed }}/{{ v.total }}</b>
@@ -63,6 +79,8 @@
       {% if wf.state == 'returned' %}<li class="cur ret">возвращен автору</li>{% endif %}</ol>
     {% if wf.actions %}
     <form method="post" action="/job/{{ job.id }}/workflow" class="wf-form">
+      <input type="hidden" name="generation" value="{{ job.generation }}">
+      <input type="hidden" name="revision" value="{{ job.revision }}">
       <textarea name="comment" rows="2" placeholder="Комментарий (для возврата автору — что исправить)"></textarea>
       <div class="dl">{% for a, label, need in wf.actions %}
         <button class="btn {{ 'ghost' if a not in ('approve','sign') else '' }} small" name="action" value="{{ a }}"
@@ -180,16 +198,16 @@
         <td class="f-src" data-mark="{{ f.bad }}">{{ f.src }}</td>
         <td class="f-fix" data-mark="{{ f.good }}">{{ f.fix }}</td>
         <td class="f-note">{{ f.note }}</td>
-        <td class="acts">{% if can('review') %}<button title="Принять" data-act="accepted">✓</button><button title="Отклонить" data-act="rejected">✕</button>
+        <td class="acts">{% if editable %}<button title="Принять" data-act="accepted">✓</button><button title="Отклонить" data-act="rejected">✕</button>
           <button title="Изменить" data-act="edit">✎</button>{% else %}<span class="muted small">{{ {'accepted':'✓','rejected':'✕'}.get(f.status, '○') }}</span>{% endif %}</td>
       </tr>
       {% endfor %}
     </table>
     <h3 style="margin-top:24px">Итог</h3>
-    <textarea id="summary" data-orig="{{ state.meta.summary }}">{{ state.meta.summary }}</textarea>
+    <textarea id="summary" {{ '' if editable else 'readonly' }} data-orig="{{ state.meta.summary }}">{{ state.meta.summary }}</textarea>
     <p class="muted">Итог — 2–4 предложения без рекомендаций (п. 0.16); слова «рекомендуется», «следует проверить» не допускаются.
     {% if state.summary_edited %}Итог изменен вручную и не пересобирается — очистите поле, чтобы он снова собирался автоматически.{% else %}Итог собирается автоматически по отмеченным замечаниям.{% endif %}</p>
-    <p>{% if can('review') %}<button class="btn" id="rebuild" data-job="{{ job.id }}">Пересобрать отчет</button>{% endif %} <span id="rebuild-msg" class="muted"></span></p>
+    <p>{% if editable %}<button class="btn" id="rebuild" data-job="{{ job.id }}">Пересобрать отчет</button>{% endif %} <span id="rebuild-msg" class="muted"></span></p>
   </div>
 
   <div class="grid g2" style="margin-top:20px">
@@ -227,4 +245,4 @@
   <p><button class="btn" id="e-save">Сохранить</button> <button class="btn ghost" onclick="closeEditor()">Отмена</button></p>
 </div></div>
 {% endblock %}
-{% block scripts %}<script>initJob({{ job.id }});</script>{% endblock %}
+{% block scripts %}<script>initJob({{ job.id }}, {{ job.generation }}, {{ job.revision }});</script>{% endblock %}

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Вход через корпоративный сервер учетных записей по OpenID Connect: Keycloak, ADFS, Microsoft Entra ID, Яндекс 360,
 Authentik, Blitz Identity и др. Поток «код авторизации» с PKCE.
 

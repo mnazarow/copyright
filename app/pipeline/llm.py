@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Вычитка смысла языковой моделью по мастер-промпту (пять проходов, п. 3.5).
 
 Модель получает мастер-промпт целиком и текст нескольких страниц, а возвращает замечания в формате findings.json.
@@ -34,6 +33,7 @@ import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from itertools import groupby
 
 from .common import AUTHOR, TYPES, Cancelled, norm, plural, yo
 
@@ -66,7 +66,8 @@ KIND_NAMES = {"network": "нет связи", "timeout": "тайм-аут", "aut
               "notfound": "модель или адрес не найдены", "config": "настройки", "ratelimit": "перегрузка",
               "server": "сбой сервиса", "badrequest": "запрос отклонен", "context": "не помещается в контекст",
               "maxtokens": "лимит ответа", "memory": "память сервера модели", "format": "формат ответа",
-              "cancelled": "остановлено", "other": "ошибка"}
+              "cancelled": "остановлено", "other": "ошибка", "pages_limit": "лимит страниц",
+              "empty": "нет текста"}
 
 
 class AIError(Exception):
@@ -260,7 +261,7 @@ def _classify(text):
 def _limit(text):
     """Допустимый максимум токенов ответа из текста ошибки («at most 4096», «> 32000, which is the maximum»)."""
     for rx in (r"at most (\d{3,6})", r"> ?(\d{3,6}), which is the maximum", r"maximum[^\d]{0,40}(\d{3,6})"):
-        m = re.search(rx, text or "", re.I)
+        m = re.search(rx, text or "", re.IGNORECASE)
         if m:
             return int(m.group(1))
     return None
@@ -322,7 +323,7 @@ def _http_error(status, body, headers, st):
 
 def _stream_error(msg, etype=""):
     kind = _classify(msg) or ("server" if re.search(r"overload|api_error|internal|unavailable|timeout", etype + " " + msg,
-                                                  re.I) else "other")
+                                                  re.IGNORECASE) else "other")
     if kind == "other" and "not found" in msg.lower():
         kind = "notfound"
     retry = kind in ("server", "memory", "other") or "rate" in etype
@@ -533,7 +534,7 @@ def _vram_text(ps, ctx=None):
     gb = s_(ps["size"] / 2 ** 30)
     if ps.get("share") is None:
         return f" ({gb} ГБ)"
-    pct = int(round(ps["share"] * 100))
+    pct = round(ps["share"] * 100)
     msg = f" ({gb} ГБ, в видеопамяти {pct}%)"
     if pct < 95 and not (ctx or {}).get("vram_warned"):
         if ctx is not None:
@@ -800,7 +801,7 @@ def _request_once(st, system, user, log, status, should_stop, label, ctx):
             raise AIError(f"тайм-аут сети при обращении к {url} ({name})", "timeout", retry=True)
         if isinstance(e, (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.NetworkError)):
             raise AIError(f"соединение с сервером модели оборвалось ({name}: {e})", "network", retry=True)
-        if isinstance(e, httpx.UnsupportedProtocol) or isinstance(e, httpx.InvalidURL):
+        if isinstance(e, (httpx.UnsupportedProtocol, httpx.InvalidURL)):
             raise AIError(f"неверный «Адрес API» {url}: {e}", "config")
         if isinstance(e, ValueError):
             raise AIError(f"сервер модели вернул непонятный ответ ({name}: {str(e)[:200]})", "format", retry=True)
@@ -853,7 +854,7 @@ def parse_json(text):
     t = (text or "").strip()
     # (?<!\s): поиск «\s*```» начинается только с первого пробела серии — прежнее выражение на длинной серии пробелов
     # внутри ответа (зацикленная модель) работало квадратичное время и держало GIL: замирал весь процесс
-    t = re.sub(r"^```(?:json)?\s*|(?<!\s)\s*```$", "", t, flags=re.M).strip()
+    t = re.sub(r"^```(?:json)?\s*|(?<!\s)\s*```$", "", t, flags=re.MULTILINE).strip()
     if not t:
         return [], "пустой ответ"
     a = min([i for i in (t.find("{"), t.find("[")) if i >= 0], default=-1)
@@ -866,18 +867,20 @@ def parse_json(text):
                 data = json.loads(fix)
             except (ValueError, RecursionError):        # RecursionError — тысячи вложенных скобок в ответе
                 continue
-            if isinstance(data, list):
-                return data, None
-            if isinstance(data, dict):
-                items = data.get("findings")
-                if items is None:
+            if isinstance(data, (dict, list)):
+                if isinstance(data, dict) and "findings" not in data:
                     return [], "в JSON нет поля «findings»"
-                return items if isinstance(items, list) else [], None
+                items = data if isinstance(data, list) else data["findings"]
+                if not isinstance(items, list) or not all(isinstance(it, dict) for it in items):
+                    return [], "поле «findings» должно содержать массив объектов"
+                return items, None
     closed = _close_truncated(body)
     if closed:
         try:
             data = json.loads(re.sub(r",\s*([}\]])", r"\1", closed))
-            return list(data.get("findings") or []), "ответ обрезан — взяты целые замечания до места обрыва"
+            items = data.get("findings")
+            if isinstance(items, list) and all(isinstance(it, dict) for it in items):
+                return items, "ответ обрезан — взяты целые замечания до места обрыва"
         except (ValueError, RecursionError, AttributeError, TypeError):
             pass
     return [], "ответ не удалось разобрать как JSON"
@@ -898,6 +901,7 @@ def validate(items, idx, st, log, drops=None):
             continue
         try:
             f = {k: yo(str(it.get(k, "")).strip()) for k in ("clause", "type", "src", "bad", "fix", "good", "note")}
+            f["source_quote"] = str(it.get("src", "")).strip()
             f["page"] = int(it.get("page"))
         except Exception:  # noqa
             drops.append(f"нет номера страницы: «{str(it.get('src', ''))[:50]}»")
@@ -995,7 +999,7 @@ def _chunk(r, system, pages, idx, label, depth=0):
     if not body.strip():
         log(f"ИИ · {label} ({rng}): на страницах нет текста — запрос не нужен")
         with r.lock:
-            r.report["ok"] += 1
+            r.report["skipped"].append({"pages": rng, "reason": "на страницах нет текста", "kind": "empty"})
         return []
     user = USER_HEAD + body
     retries = int(st.get("ai_retries") if st.get("ai_retries") is not None else 2)
@@ -1094,11 +1098,14 @@ def _chunk(r, system, pages, idx, label, depth=0):
             r.ctx["slow_warned"] = True
             log(f"ИИ ⚠ модель начала отвечать через {s_(res['first'])} с при «Тайм-ауте ожидания ответа» {int(first_to)} с "
                 "— запас мал, следующие части могут не уложиться. Увеличьте тайм-аут")
-        if res.get("finish") in ("length", "max_tokens"):
+        limited = res.get("finish") in ("length", "max_tokens")
+        if limited:
             log(f"ИИ ⚠ {label} ({rng}): ответ обрезан лимитом «Максимум токенов ответа» "
                 f"({r.ctx.get('max_tokens') or st.get('ai_max_tokens')})")
             if len(pages) > 1 and depth < 5:
                 return _split(r, system, pages, idx, label, depth, "ответ модели обрезан лимитом токенов")
+        if perr and items and len(pages) > 1 and depth < 5:
+            return _split(r, system, pages, idx, label, depth, perr)
         if perr and not items:
             preview = re.sub(r"\s+", " ", res["text"])[:240]
             log(f"ИИ ✗ {tag}: {perr}. Начало ответа: «{preview}»")
@@ -1118,8 +1125,13 @@ def _chunk(r, system, pages, idx, label, depth=0):
         with r.lock:
             r.report["dropped"] += len(drops)
             r.report["accepted"] += len(out)
-            r.report["ok"] += 1
-        log(f"ИИ ✓ {label} ({rng}): замечаний в ответе {len(items)}, принято после проверки цитат {len(out)}"
+            if limited or perr or drops:
+                reason = perr or ("ответ обрезан лимитом токенов" if limited else "часть замечаний не прошла проверку")
+                r.report["failed"].append({"pages": rng, "reason": reason, "kind": "maxtokens" if limited else "format"})
+            else:
+                r.report["ok"] += 1
+        status = "⚠" if limited or perr or drops else "✓"
+        log(f"ИИ {status} {label} ({rng}): замечаний в ответе {len(items)}, принято после проверки цитат {len(out)}"
             + (f", отброшено {len(drops)}" if drops else ""))
         for d in drops[:8]:
             log(f"ИИ · отброшено: {d}")
@@ -1133,6 +1145,7 @@ def _split(r, system, pages, idx, label, depth, why):
     mid = len(pages) // 2
     with r.lock:
         r.report["splits"] += 1
+        r.report["chunks"] += 1
     r.log(f"ИИ ✂ {label} ({_rng(pages)}): {why} — делю на две части: {_rng(pages[:mid])} и {_rng(pages[mid:])}")
     return (_chunk(r, system, pages[:mid], idx, label + ".1", depth + 1) +
             _chunk(r, system, pages[mid:], idx, label + ".2", depth + 1))
@@ -1181,17 +1194,33 @@ def run(dump, idx, st, extra, log, progress=None, status=None, should_stop=None,
     report = report if report is not None else {}
     prov = st.get("ai_provider")
     if prov in (None, "", "none") and not os.environ.get("KORREKTOR_AI_MOCK"):
+        if st.get("mode") == "rules_ai":
+            why = "провайдер языковой модели не выбран"
+            log(f"ИИ ✗ {why}. Выполнены только правила.")
+            report.update(_Run(st, log, status, should_stop, 1, {}).report)
+            report["failed"].append({"pages": "весь документ", "reason": why, "kind": "config"})
         return []
     system = master_prompt() + "\n" + SERVICE_RULES
     if extra.strip():
         system += "\n## ДОПОЛНИТЕЛЬНЫЕ УКАЗАНИЯ\n" + extra
     limit = int(st.get("ai_max_pages") or 300)
     pages = dump["lines"][:limit]
+    omitted = []
     if len(dump["lines"]) > limit:
+        omitted.append({"pages": _rng(dump["lines"][limit:]), "kind": "pages_limit",
+                        "reason": f"лимит страниц для ИИ: {limit}"})
         log(f"ИИ ⚠ документ длиннее лимита — модель проверит первые {limit} из {len(dump['lines'])} страниц "
             "(настройка «Лимит страниц для ИИ»)")
     n = max(1, int(st.get("ai_pages_per_request") or 6))
-    chunks = [pages[i:i + n] for i in range(0, len(pages), n)]
+    chunks = []
+    # Иначе пустой скан внутри запроса «стр. 1–3» исчезнет из текста, но будет учтен как проверенный.
+    for readable, group in groupby(pages, key=lambda pg: bool(page_text(pg).strip())):
+        span = list(group)
+        if readable:
+            chunks.extend(span[i:i + n] for i in range(0, len(span), n))
+        else:
+            omitted.append({"pages": _rng(span), "reason": "на страницах нет текста", "kind": "empty"})
+            log(f"ИИ · {_rng(span)}: нет текста для проверки")
     par = max(1, int(st.get("ai_parallel") or 1))
     ctx = {"compat": set()}
     mock = bool(os.environ.get("KORREKTOR_AI_MOCK"))
@@ -1212,7 +1241,7 @@ def run(dump, idx, st, extra, log, progress=None, status=None, should_stop=None,
     report.update(provider=prov or "mock", model=st.get("ai_model") or "", parallel=par, pages_per_request=n,
                   chunks=len(chunks))
     if not chunks:
-        report.update(ok=0, failed=[], skipped=[], requests=0, retries=0, splits=0, tokens_in=0, tokens_out=0,
+        report.update(ok=0, failed=[], skipped=omitted, requests=0, retries=0, splits=0, tokens_in=0, tokens_out=0,
                       dropped=0, accepted=0, seconds=0.0, seconds_total=0.0)
         return []
     if prov == "ollama" and not mock:
@@ -1220,11 +1249,12 @@ def run(dump, idx, st, extra, log, progress=None, status=None, should_stop=None,
         if why:
             log(f"ИИ ⛔ {why}")
             log("ИИ ⛔ вычитка моделью не выполнена — задание завершается с результатами правил")
-            report.update(ok=0, failed=[{"pages": f"{_rng(pages)}", "reason": str(why), "kind": why.kind}], skipped=[],
+            report.update(ok=0, failed=[{"pages": f"{_rng(pages)}", "reason": str(why), "kind": why.kind}], skipped=omitted,
                           requests=0, retries=0, splits=0, tokens_in=0, tokens_out=0, dropped=0, accepted=0,
                           seconds=0.0, seconds_total=0.0)
             return []
     r = _Run(st, log, status, should_stop, len(chunks), ctx)
+    r.report["skipped"].extend(omitted)
     t0 = time.time()
 
     def work(i_chunk):
@@ -1308,8 +1338,8 @@ def diagnose(st, full=False, log=None):
     lines = []
     prov = st.get("ai_provider")
     if prov in (None, "", "none"):
-        return False, ["Провайдер не выбран: «Провайдер языковой модели» — «Не подключен». Выберите провайдера и "
-                       "сохраните настройки"]
+        return False, [("Провайдер не выбран: «Провайдер языковой модели» — «Не подключен». Выберите провайдера и "
+                       "сохраните настройки")]
     lines.append(f"Провайдер: {prov}, модель: {st.get('ai_model') or '—'}, адрес: {endpoint(st)}")
     ctx = {"compat": set()}
     info = {}

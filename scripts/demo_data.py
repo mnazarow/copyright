@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """Демонстрационные данные для разделов «Аналитика» и «Тренды».
 
 Берет уже проверенные задания из папки данных и создает их «исторические» копии за прошедшие месяцы:
@@ -74,11 +72,15 @@ def main():
         return
 
     sp = os.path.join(a.data, "settings.json")
-    st = json.load(open(sp, encoding="utf-8")) if os.path.exists(sp) else {}
+    st = {}
+    if os.path.exists(sp):
+        with open(sp, encoding="utf-8") as stream:
+            st = json.load(stream)
     keep = int(st.get("retention_days", 30) or 0)
     if keep and keep < a.days:
         st["retention_days"] = 0
-        json.dump(st, open(sp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        with open(sp, "w", encoding="utf-8") as stream:
+            json.dump(st, stream, ensure_ascii=False, indent=1)
         print(f"Настройка «Хранить задания, дней» была {keep} — установлено 0 (не удалять), иначе служба "
               "удалит демо-задания с прошлыми датами. Верните значение после показа.")
 
@@ -110,7 +112,8 @@ def main():
         bid = f"demo-{t:%Y%m%d}"
         name = f"{base['name']} v{v} (демо)"
         sdir = os.path.join(a.data, "jobs", str(base["id"]))
-        state = json.load(open(os.path.join(sdir, "state.json"), encoding="utf-8"))
+        with open(os.path.join(sdir, "state.json"), encoding="utf-8") as stream:
+            state = json.load(stream)
         fs = state["findings"]
         # со временем документы чище: часть ошибок «исправлена» в новых версиях
         ai = (k * 7 + v) % len(AUTHORS)
@@ -152,14 +155,16 @@ def main():
         jid = cur.lastrowid
         ddir = os.path.join(a.data, "jobs", str(jid))
         shutil.copytree(sdir, ddir, copy_function=_link, ignore=shutil.ignore_patterns("state.json", "stats.json", "timing.json"))
-        json.dump(state, open(os.path.join(ddir, "state.json"), "w", encoding="utf-8"), ensure_ascii=False)
+        with open(os.path.join(ddir, "state.json"), "w", encoding="utf-8") as stream:
+            json.dump(state, stream, ensure_ascii=False)
         steps = [("Извлечение текста и координат (extract.py)", 0.25), ("Правила типографики, кодов и данных", 0.1),
                  ("Словарная проверка", 0.15), ("Сборка отчета DOCX и машинная проверка (25 требований)", 0.2)]
         if any(f["rule"] == "ai" for f in fs):
             steps.insert(3, ("ИИ: вычитка смысла по мастер-промпту", 0.0))
         rest = dur - sum(p * dur for _, p in steps)
         timing = [{"step": s, "sec": round(p * dur if p else rest, 2)} for s, p in steps]
-        json.dump(timing, open(os.path.join(ddir, "timing.json"), "w", encoding="utf-8"), ensure_ascii=False)
+        with open(os.path.join(ddir, "timing.json"), "w", encoding="utf-8") as stream:
+            json.dump(timing, stream, ensure_ascii=False)
         made += 1
     db.commit()
     print(f"Создано демо-заданий: {made} (период {plan[0]:%d.%m.%Y} — {plan[-1]:%d.%m.%Y})")

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Версия 1.6: скрипт правок InDesign, согласование, рисунки и таблицы, сверка языковых версий,
 вход по сертификату, шифрование резервных копий."""
 import json
@@ -8,12 +7,12 @@ import subprocess
 import time
 
 import pytest
+from conftest import make_pdf
 from fastapi.testclient import TestClient
 
 from app import core, users
 from app.main import app
 from app.pipeline import indesign
-from conftest import make_pdf
 
 O = {"Origin": "http://testserver"}
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -72,7 +71,7 @@ def run_jsx(js, stories, options, tmp_path):
     (tmp_path / "s.jsx").write_text(js)
     (tmp_path / "s.json").write_text(json.dumps({"stories": stories, "options": options}, ensure_ascii=False))
     r = subprocess.run(["node", os.path.join(HERE, "js", "indesign_mock.js"), str(tmp_path / "s.jsx"), str(tmp_path / "s.json")],
-                       capture_output=True, text=True, timeout=60)
+                       check=False, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
 
@@ -193,6 +192,7 @@ def test_figures_rule():
 
 def _noise_png(seed):
     import random
+
     import pymupdf
     random.seed(seed)
     pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 64, 64), False)
@@ -206,6 +206,7 @@ def _noise_png(seed):
 def test_duplicate_images(tmp_path):
     import pymupdf
     from conftest import FONT
+
     from app.pipeline import images
     a, b = _noise_png(1), _noise_png(2)
     d = pymupdf.open()
@@ -392,6 +393,7 @@ def test_settings_save_keeps_concurrent_additions(admin):
 def test_backup_env_without_secrets(tmp_path, monkeypatch):
     import io
     import tarfile
+
     from app import backup
     env = tmp_path / "korrektor.env"
     env.write_text("KORREKTOR_PORT=8080\nKORREKTOR_SECRET=abc\nKORREKTOR_ADMIN_PASSWORD=Pass\n")
@@ -400,7 +402,8 @@ def test_backup_env_without_secrets(tmp_path, monkeypatch):
     with tarfile.open(fileobj=buf, mode="w") as t:
         backup._add_env(t, encrypted=False)
     buf.seek(0)
-    text = tarfile.open(fileobj=buf).extractfile("etc/korrektor.env").read().decode()
+    with tarfile.open(fileobj=buf) as restored:
+        text = restored.extractfile("etc/korrektor.env").read().decode()
     assert "KORREKTOR_PORT=8080" in text and "abc" not in text and "Pass" not in text
 
 

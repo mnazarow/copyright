@@ -1,12 +1,14 @@
 # build.py v2 — собирает отчет DOCX из findings.json строго по требованиям оформления.
 # Запуск:  python build.py findings.json out.docx
-import sys, json
+import json
+import sys
+
 from docx import Document
-from docx.shared import Pt, Cm, RGBColor
 from docx.enum.section import WD_ORIENT
 from docx.enum.table import WD_TABLE_ALIGNMENT
-from docx.oxml.ns import qn
 from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Cm, Pt, RGBColor
 
 IN = sys.argv[1] if len(sys.argv) > 1 else "findings.json"
 OUT = sys.argv[2] if len(sys.argv) > 2 else "otchet.docx"
@@ -14,7 +16,8 @@ NAVY, RED, GREEN, GREY = "0F4382", RGBColor(0xC0, 0, 0), RGBColor(0x00, 0x80, 0x
 # маркер = часть цитаты, которую надо выделить. Несколько частей разделяются « … ».
 # Прочерк «—» означает «выделять нечего» (ячейка остается черной).
 
-data = json.load(open(IN, encoding="utf-8"))
+with open(IN, encoding="utf-8") as stream:
+    data = json.load(stream)
 meta, F = data["document"], data["findings"]
 F = sorted(F, key=lambda r: (int(r["page"]) if str(r["page"]).isdigit() else 999, str(r["clause"])))
 

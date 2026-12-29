@@ -100,7 +100,14 @@ function renderLog(pre, text) {
   pre.appendChild(frag);
   while (pre.childNodes.length > 6000) pre.removeChild(pre.firstChild);    // браузер не тормозит на длинных журналах
 }
-function initJob(id) {
+function initJob(id, generation, revision) {
+  async function updateRevision(resp) {
+    const r = await resp.json();
+    revision = r.revision;
+    const field = $('.wf-form [name="revision"]');
+    if (field) field.value = revision;
+    if ($('#dirty-report')) $('#dirty-report').hidden = false;
+  }
   const pre = $('#joblog');
   if (pre) { const t = pre.textContent; pre.textContent = ''; renderLog(pre, t); pre.scrollTop = pre.scrollHeight; }
   const run = $('#running');
@@ -176,17 +183,18 @@ function initJob(id) {
       $('#editor').classList.add('on'); return;
     }
     const status = tr.dataset.status === act ? 'new' : act;
-    const resp = await fetch(`/api/jobs/${id}/findings/${fid}`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({status})})
+    const resp = await fetch(`/api/jobs/${id}/findings/${fid}`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({status, generation, revision})})
       .catch(() => null);
     if (!resp || !resp.ok) {
       const e = resp ? await resp.json().catch(() => ({})) : {};
       alert('Отметка не сохранена: ' + (e.error || e.detail || 'нет связи с сервером')); return;
     }
+    await updateRevision(resp);
     tr.dataset.status = status; tr.className = status;
   }));
   $('#e-save') && $('#e-save').addEventListener('click', async () => {
-    const tr = editing, body = {type: $('#e-type').value, fix: $('#e-fix').value, good: $('#e-good').value, note: $('#e-note').value, status: 'accepted'};
-    if (body.type !== 'Требует проверки автором' && (!body.good || !body.fix.includes(body.good))) {
+    const tr = editing, body = {generation, revision, type: $('#e-type').value, fix: $('#e-fix').value, good: $('#e-good').value, note: $('#e-note').value, status: 'accepted'};
+    if (body.type !== 'Требует проверки автором' && (!body.good || !body.good.split(' … ').every(part => body.fix.includes(part)))) {
       alert('Исправленный фрагмент должен дословно входить в текст «Как правильно» — иначе отчет не пройдет машинную проверку.'); return;
     }
     if (body.type !== 'Требует проверки автором' && body.fix.trim() === $('.f-src', tr).textContent.trim()) {
@@ -196,6 +204,7 @@ function initJob(id) {
     if (body.type === 'Требует проверки автором') { body.fix = '—'; body.good = '—'; }
     const resp = await fetch(`/api/jobs/${id}/findings/${tr.dataset.id}`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
     if (!resp.ok) { const e = await resp.json().catch(() => ({})); alert(e.detail || e.error || 'Не сохранено'); return; }
+    await updateRevision(resp);
     tr.dataset.type = body.type; tr.children[2].textContent = body.type;
     const fx = $('.f-fix', tr); fx.textContent = body.fix; fx.dataset.mark = body.good; markCell(fx);
     $('.f-note', tr).textContent = body.note; tr.dataset.status = 'accepted'; tr.className = 'accepted';
@@ -203,7 +212,7 @@ function initJob(id) {
   });
   $('#rebuild') && $('#rebuild').addEventListener('click', async () => {
     const msg = $('#rebuild-msg'); msg.textContent = 'Сборка отчета и 25 проверок…';
-    const sm = $('#summary'), body = {};
+    const sm = $('#summary'), body = {generation, revision};
     if (sm && sm.value !== sm.dataset.orig) body.summary = sm.value;     // итог отправляется, только если его изменили
     let resp = null, r = {};
     try {
@@ -225,7 +234,11 @@ function initSettings() {
   form.addEventListener('input', e => { const s = e.target.closest('.setting'); if (s) s.classList.add('changed'); $('#dirty').textContent = 'Есть несохраненные изменения'; });
   $('#s-search').addEventListener('input', e => {
     const q = e.target.value.toLowerCase().trim();
-    $$('.setting').forEach(s => { s.style.display = !q || s.dataset.search.includes(q) ? '' : 'none'; if (q && s.dataset.search.includes(q)) s.classList.add('open'); });
+    $$('.setting').forEach(s => {
+      const text = (s.dataset.search || $('.title', s)?.textContent || '').toLowerCase();
+      s.style.display = !q || text.includes(q) ? '' : 'none';
+      if (q && text.includes(q)) s.classList.add('open');
+    });
     $$('.group').forEach(g => { const any = $$('.setting', g).some(s => s.style.display !== 'none'); g.style.display = any || !q || !$$('.setting', g).length ? '' : 'none'; });
   });
   const links = $$('.side a[data-g]');

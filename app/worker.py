@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Процесс обработки одного задания или сводки пакета (запускается веб-сервером, см. core._process):
 
     python -m app.worker job <номер>
@@ -16,7 +15,6 @@ import signal
 import sys
 import threading
 import time
-
 
 EXIT_INTERRUPTED = 75                                # см. core.EXIT_INTERRUPTED
 
@@ -87,6 +85,7 @@ def main(argv):
         core._run_job(jid)
         return 0
     import fcntl
+
     from . import batch
     with open(os.path.join(core.BATCHES, ".summary.lock"), "a") as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)      # два последних задания пакета завершились одновременно

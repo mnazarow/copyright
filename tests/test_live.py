@@ -1,15 +1,14 @@
-# -*- coding: utf-8 -*-
 """Журнал обработки в реальном времени, кнопка «Остановить», этапы с длительностью, страницы ошибок."""
 import time
 
 import pytest
+from conftest import make_pdf
 from fastapi.testclient import TestClient
+from test_ai import Fake
 
 from app import core
 from app.main import app, read_log
 from app.pipeline import llm
-from conftest import make_pdf
-from test_ai import Fake
 
 O = {"Origin": "http://testserver"}
 AI_KEYS = ("ai_provider", "ai_base_url", "ai_model", "ai_timeout", "ai_heartbeat", "ai_retries", "mode",

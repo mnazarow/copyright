@@ -3,3 +3,6 @@ __pycache__/
 .pytest_cache/
 data/
 app/BUILD
+.env
+.env.*
+.venv/

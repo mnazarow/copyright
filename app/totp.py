@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Двухфакторный вход: одноразовые коды TOTP (RFC 6238) — Яндекс Ключ, Google Authenticator, Microsoft Authenticator,
 FreeOTP, Bitwarden, KeePassXC и т. п. Плюс 8 резервных кодов на случай потери телефона.
 
@@ -79,7 +78,8 @@ def get(login):
     """→ {secret, last, recovery: [хэши]} или None, если двухфакторный вход не включен."""
     if _builtin(login):
         try:
-            d = json.load(open(ADMIN_FILE, encoding="utf-8"))
+            with open(ADMIN_FILE, encoding="utf-8") as stream:
+                d = json.load(stream)
             return d if d.get("secret") else None
         except (OSError, ValueError):
             return None

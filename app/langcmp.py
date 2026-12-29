@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Сверка языковых версий документа (например, русский и английский каталоги).
 
 Переводчик и верстальщик чаще всего ошибаются не в словах, а в данных: потерянная строка таблицы, «5,5» вместо «7,5»,
@@ -15,7 +14,9 @@ from collections import Counter
 
 from . import core
 from .pipeline.common import PairCache
-from .pipeline.products import TOKEN, norm as anorm
+from .pipeline.numbers import NUM_EN, NUM_RU, matched_number
+from .pipeline.products import TOKEN
+from .pipeline.products import norm as anorm
 
 UNITS = [  # (класс, регулярное выражение единицы; русские и английские написания)
     ("кВт", r"кВт|kW"), ("Вт", r"Вт|W"), ("МВт", r"МВт|MW"), ("м3/ч", r"м[3³]\s?/\s?ч|m[3³]\s?/\s?h|cmh"),
@@ -26,8 +27,6 @@ UNITS = [  # (класс, регулярное выражение единицы
     ("%", r"%"), ("ч", r"ч|h"), ("мин", r"мин|min"),
 ]
 UNIT_RX = "|".join(f"(?P<u{i}>{rx})" for i, (_, rx) in enumerate(UNITS))
-NUM_RU = r"\d{1,3}(?:[   ]\d{3})+(?:,\d+)?|\d+(?:,\d+)?"
-NUM_EN = r"\d{1,3}(?:[,\u00a0\u202f ]\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
 
 
 _CYR, _LAT = re.compile(r"[А-Яа-яЁё]"), re.compile(r"[A-Za-z]")
@@ -41,15 +40,9 @@ def lang_of(text):
     return "ru" if cyr >= lat else "en"
 
 
-def _canon(raw, lang):
-    s = raw.replace(" ", " ").replace(" ", " ")
-    if lang == "ru":
-        s = s.replace(" ", "").replace(",", ".")
-    else:
-        s = s.replace(",", "").replace(" ", "")
-    try:
-        v = float(s)
-    except ValueError:
+def _canon(match, lang):
+    v = matched_number(match, lang)
+    if v is None:
         return None
     return f"{v:.6f}".rstrip("0").rstrip(".")
 
@@ -60,8 +53,7 @@ def _blank(text, spans):
         return text
     out, pos = [], 0
     for a, b in sorted(spans):
-        if a < pos:
-            a = pos
+        a = max(a, pos)
         if b <= a:
             continue
         out.append(text[pos:a])
@@ -77,7 +69,7 @@ def extract(text, lang):
     rx = re.compile(rf"(?<![\w.,])({num})\s?(?:{UNIT_RX})(?![\w])")
     with_units, spans = Counter(), []
     for m in rx.finditer(text):
-        v = _canon(m.group(1), lang)
+        v = _canon(m, lang)
         unit = next((UNITS[i][0] for i in range(len(UNITS)) if m.group(f"u{i}")), "")
         if v is not None and unit:
             with_units[(v, unit)] += 1
@@ -92,7 +84,7 @@ def extract(text, lang):
     rest = _blank(rest, mspans)
     plain = Counter()
     for m in re.finditer(rf"(?<![\w.,])({num})(?![\w]|[.,]\d)", rest):
-        v = _canon(m.group(1), lang)
+        v = _canon(m, lang)
         if v is not None and v not in ("0", "1"):         # «1», «0» — слишком часто в тексте
             plain[v] += 1
     return with_units, plain, models
@@ -112,7 +104,7 @@ def _fmt(item, lang):
         v, u = item
         v = v.replace(".", ",") if lang == "ru" else v
         return f"{v} {u}" if u != "%" else f"{v}%"
-    return item.replace(".", ",") if lang == "ru" and re.fullmatch(r"[\d.]+", item) else item
+    return item.replace(".", ",") if lang == "ru" and re.fullmatch(r"-?[\d.]+", item) else item
 
 
 def diff(ca, cb):

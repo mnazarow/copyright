@@ -36,7 +36,7 @@
           <button type="button" class="btn ghost small" onclick="testConn('/settings/test-ai?full=1', this, $('#ai-test-out'))"
             title="Запрос с настоящим мастер-промптом: сколько модель читает промпт, помещается ли он в контекст, отвечает ли JSON. У облачных API расходует около 30 тысяч токенов">Полная проверка с мастер-промптом</button></p>
           <p class="muted pre-line small" id="ai-test-out"></p>{% endif %}
-        {% if g == 'system' %}<div class="setting"><div class="title">Резервные копии</div>
+        {% if g == 'system' %}<div class="setting" data-search="резервные копии"><div class="title">Резервные копии</div>
           <div class="short">{% if bstat.last %}Последняя: {{ bstat.last.replace('T', ' ') }} ({{ bstat.reason }}), {{ (bstat.size // 1024) }} КБ — {{ bstat.file }}{% else %}Копий еще не было.{% endif %}
           {% if bstat.error %}<br><span class="bad-t">Ошибка: {{ bstat.error }}</span>{% endif %}</div>
           <p><button type="button" class="btn ghost small" onclick="testConn('/settings/backup-now', this)">Сделать копию сейчас</button> <span class="muted"></span></p>
@@ -53,7 +53,7 @@
             <p><input type="file" form="bk-upload" name="file" accept=".tgz,.gz,.enc,application/gzip">
               <button class="btn ghost small" form="bk-upload">Загрузить</button></p></details>
         </div>{% endif %}
-        {% if g == 'standard' %}<div class="setting"><div class="title">Справочник продукции</div>
+        {% if g == 'standard' %}<div class="setting" data-search="справочник продукции"><div class="title">Справочник продукции</div>
           <div class="short">{% if pref and pref.file %}Загружен {{ pref.time }}: «{{ pref.file }}», позиций {{ pref.items }}{% if pref.units %}; сверяемые характеристики:
             {% for n, u in pref.units.items() %}{{ n }} ({{ u }}){{ ', ' if not loop.last }}{% endfor %}{% else %}; колонок с единицами измерения нет — сверяются только артикулы{% endif %}.
             <a href="/settings/products.csv">Скачать</a>{% else %}Не загружен. Первая колонка — артикул, далее наименование и характеристики с единицей в заголовке: «Мощность, кВт».{% endif %}</div>
@@ -73,7 +73,7 @@
           <p><button type="button" class="btn ghost small" onclick="testConn('/settings/mgmt-report-now', this)">Отправить отчет для руководства сейчас</button>
           <span class="muted"></span></p>{% endif %}
         {% if g == 'access' %}<p><a class="btn ghost small" href="/admin/users">Пользователи и роли →</a> <a class="btn ghost small" href="/admin/audit">Журнал действий →</a></p>
-          <div class="setting"><div class="title">Проверить вход LDAP</div><div class="short">Сначала сохраните настройки. Пароль никуда не записывается.</div>
+          <div class="setting" data-search="проверить вход ldap"><div class="title">Проверить вход LDAP</div><div class="short">Сначала сохраните настройки. Пароль никуда не записывается.</div>
           <div class="filters"><input type="text" id="ldap-login" placeholder="логин"><input type="password" id="ldap-pw" placeholder="пароль">
           <button type="button" class="btn ghost small" onclick="testLdap(this)">Проверить</button><span class="muted"></span></div></div>{% endif %}
         {% if g == 'spelling' %}<p><button type="button" class="btn ghost small" onclick="testConn('/settings/test-lt', this)">Проверить связь с LanguageTool</button>

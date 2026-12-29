@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Пользователи и роли, журнал, сравнение версий, документы Word, уведомления, цели и рекомендации, метрики."""
 import http.server
 import json
@@ -7,14 +6,15 @@ import shutil
 import socketserver
 import threading
 import time
+from typing import ClassVar
 
 import pytest
+from conftest import TEXT, make_pdf
 from fastapi.testclient import TestClient
 
 from app import core, notify, users
 from app.main import app
 from app.pipeline import office
-from conftest import TEXT, make_pdf
 
 O = {"Origin": "http://testserver"}
 
@@ -134,7 +134,7 @@ def test_word_upload(admin, tmp_path):
 
 class _Sink(socketserver.StreamRequestHandler):
     """Простейший SMTP-приемник для теста."""
-    box = []
+    box: ClassVar[list] = []
 
     def handle(self):
         w = lambda s: self.wfile.write((s + "\r\n").encode())
@@ -167,7 +167,7 @@ class _Sink(socketserver.StreamRequestHandler):
 
 
 class _Hook(http.server.BaseHTTPRequestHandler):
-    got = []
+    got: ClassVar[list] = []
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -253,10 +253,12 @@ def test_extract_merges_fragmented_lines(tmp_path):
     doc.save(p)
     import subprocess
     import sys
+
     from app.pipeline.run import SCRIPTS
     subprocess.run([sys.executable, os.path.join(SCRIPTS, "extract.py"), str(p)], cwd=tmp_path, check=True,
                    capture_output=True)
-    dump = json.load(open(tmp_path / "dump.json", encoding="utf-8"))
+    with open(tmp_path / "dump.json", encoding="utf-8") as stream:
+        dump = json.load(stream)
     texts = [ln["text"] for ln in dump["lines"][0]["lines"]]
     assert any("Диапазон давления 10-20" in t for t in texts), texts
     shutil.rmtree(tmp_path, ignore_errors=True)

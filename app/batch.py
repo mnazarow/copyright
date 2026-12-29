@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Пакет документов: сравнение версий (п. 3.8) и сверка реквизитов между документами (п. 5.15)."""
 import difflib
 import hashlib
@@ -6,7 +5,7 @@ import json
 import os
 import re
 
-from . import core
+from . import core, reports
 from .pipeline.autofix import nearest_address
 from .pipeline.common import AUTHOR, norm, yo
 
@@ -101,15 +100,48 @@ def _collect_requisites(k, d, seen):
                     seen.setdefault(key, {}).setdefault(k, {})[addr] = p["pdf_page"]
 
 
+def _path(batch):
+    if not batch or not re.fullmatch(r"[\w-]+", batch):
+        return None
+    return os.path.join(core.BATCHES, batch + ".json")
+
+
+def invalidate(batch):
+    path = _path(batch)
+    if path:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+def _signature(jobs):
+    return [[j["id"], j.get("generation", 0), j["status"]] for j in jobs]
+
+
+def _calculate(batch, jobs):
+    path = _path(batch)
+    if not path or len(jobs) < 2 or any(j["status"] not in ("done", "failed") for j in jobs):
+        return None
+    try:
+        res = analyze(jobs, core.load_settings())
+    except (OSError, ValueError):
+        return None
+    res["members"] = _signature(jobs)
+    if res["members"] != _signature(core.list_jobs(batch=batch)):
+        return None
+    core.write_json_atomic(path, res, indent=1)
+    if res["members"] != _signature(core.list_jobs(batch=batch)):
+        invalidate(batch)
+        return None
+    return res
+
+
 def maybe_finish(batch):
-    jobs = core.list_jobs(batch=batch)
-    if len(jobs) < 2 or any(j["status"] in ("queued", "running", "uploading") for j in jobs):
+    res = _calculate(batch, core.list_jobs(batch=batch))
+    if not res:
         return
-    st = core.load_settings()
-    res = analyze(jobs, st)
-    core.write_json_atomic(os.path.join(core.BATCHES, batch + ".json"), res, indent=1)
-    # расхождения реквизитов → в отчет документа, где адрес отличается
-    from .pipeline import run
+    # Расхождения реквизитов включаем только в еще редактируемые документы.
     by_job = {}
     seen_addr = set()
     for r in res["requisites"]:
@@ -119,9 +151,15 @@ def maybe_finish(batch):
         by_job.setdefault(r["job"], []).append(r)
     for jid, items in by_job.items():
         with core.state_lock(jid):
+            if res["members"] != _signature(core.list_jobs(batch=batch)):
+                return
+            job = core.get_job(jid)
+            if not job or job["status"] != "done" or reports.locked(job):
+                continue
             state = core.load_state(jid)
             if not state:
                 continue
+            old_count = len(state["findings"])
             have = {norm(f["src"]) for f in state["findings"]}
             for r in items:
                 src = yo(r["address"])
@@ -133,18 +171,23 @@ def maybe_finish(batch):
                     "note": f"Сверка с другими документами пакета: рядом с «{r['key']}» в документах {', '.join(r['docs'][:3])} "
                             f"указан адрес «{yo(r['others'][0]) if r['others'] else ''}» (п. 5.15)."})
                 have.add(norm(src))
-            job = core.get_job(jid)
-            if not job:
-                continue
-            s2 = dict(st)
-            s2.update(json.loads(job.get("settings") or "{}"))
-            state["verify"] = run.build_report(core.job_dir(jid), state, s2, lambda m: None)
-            core.save_state(jid, state)
-            v = state["verify"]
-            core.update_job(jid, findings=v.get("count", 0), verify_ok=1 if v.get("ok") else 0,
-                            verify_score=f"{v.get('passed', 0)}/{v.get('total', 0)}")
+            if len(state["findings"]) != old_count:
+                reports.mark_dirty(job)
+                core.save_state(jid, state)
+                reports.rebuild(job, state)
 
 
 def load(batch):
-    p = os.path.join(core.BATCHES, batch + ".json")
-    return json.load(open(p, encoding="utf-8")) if os.path.exists(p) else None
+    path = _path(batch)
+    if not path:
+        return None
+    jobs = core.list_jobs(batch=batch)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            res = json.load(fh)
+        if len(jobs) >= 2 and res.get("members") == _signature(jobs):
+            return res
+        invalidate(batch)
+    except (OSError, ValueError):
+        pass
+    return _calculate(batch, jobs)

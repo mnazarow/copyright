@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Конвейер одного задания: извлечение → правила → словарь → ИИ → findings.json → DOCX → verify."""
 import datetime as dt
 import json
@@ -12,8 +11,20 @@ import time
 
 import pymupdf
 
+from ..settings_schema import TYPO_CATS
 from . import autofix, exports, llm, office, preflight, spell
-from .common import AUTHOR, Cancelled, PageIndex, dur, norm, page_list, pdf_lock, plural, safe_dpi, yo
+from .common import (
+    AUTHOR,
+    Cancelled,
+    PageIndex,
+    dur,
+    norm,
+    page_list,
+    pdf_lock,
+    plural,
+    safe_dpi,
+    yo,
+)
 
 _log = logging.getLogger("korrektor")
 
@@ -22,6 +33,8 @@ PY = sys.executable
 
 TOKEN_LISTS = ("mixed_alphabet_tokens", "number_unit_no_gap", "cyrillic_times_sign", "latin_single_letters")
 CAT_NAMES = {"table_issues": "таблицы", "toc_issues": "содержание", "page_refs": "ссылки «стр. N»"}
+CAT_SETTINGS = {cat: key for key, _, cat, *_ in TYPO_CATS}
+CAT_SETTINGS.update({"таблицы": "check_tables", "содержание": "check_toc", "ссылки «стр. N»": "check_refs"})
 
 
 def sh(args, cwd, timeout=1800, env=None, should_stop=None, on_progress=None, beat=None):
@@ -47,6 +60,8 @@ def sh(args, cwd, timeout=1800, env=None, should_stop=None, on_progress=None, be
                 parts.append(line)
         except Exception:  # noqa
             pass
+        finally:
+            stream.close()
 
     threads = [threading.Thread(target=pump, args=(proc.stdout, out, None), daemon=True),
                threading.Thread(target=pump, args=(proc.stderr, err, on_progress), daemon=True)]
@@ -177,8 +192,8 @@ def make_meta(name, dump, findings, pf, st, ocr_done, scans):
         notes.append("серые заглушки на месте иллюстраций: стр. " + page_list(pf["placeholders"]))
     if ocr_done:
         notes.append("страницы-сканы распознаны OCR: " + page_list(ocr_done))
-    elif scans:
-        notes.append("страницы без текстового слоя (изображения): " + page_list(scans))
+    if set(scans) - set(ocr_done):
+        notes.append("сканы без распознанного текста: " + page_list(set(scans) - set(ocr_done)))
     if pf and pf.get("curves"):
         notes.append("текст в кривых, не проверялся: " + page_list(pf["curves"]))
     if notes:
@@ -186,8 +201,8 @@ def make_meta(name, dump, findings, pf, st, ocr_done, scans):
     hl = [f"Документ: {name}" + (f" — «{title}»" if title else "") + (f", версия {ver}" if ver else ""),
           vol, f"Дата вычитки: {dt.date.today().strftime('%d.%m.%Y')}",
           "Нумерация: физические страницы PDF, отсчет от первой страницы файла",
-          "Проверка верстки: выполнена по координатам строк" +
-          (f"; на страницах {page_list(ocr_done)} (OCR) — по распознанному тексту" if ocr_done else "")]
+          ("Проверка верстки по координатам извлеченных строк" if "layout" in (st.get("passes") or [])
+           else "Проверка верстки отключена")]
     if pf and pf.get("items"):
         hl.append("Технический контроль PDF: " + "; ".join(pf["items"])[:600])
     hl += [x for x in (st.get("report_extra_header") or "").splitlines() if x.strip()]
@@ -204,18 +219,29 @@ def clean(s):
     return CTRL.sub("", s) if isinstance(s, str) else s
 
 
-def make_summary(findings, pages, curves=None):
-    if not findings and curves:
-        return (f"Проверено {pages} {plural(pages, 'страница', 'страницы', 'страниц')}. Текстовый слой отсутствует "
-                f"(текст переведен в кривые) на страницах {page_list(curves)} — их текст не вычитывался.")
+def make_summary(findings, pages, curves=None, coverage=None):
+    coverage = coverage or {}
+    unread = coverage.get("unread_pages") or curves
+    if unread:
+        intro = (f"Проверка неполная. Текст не прочитан на страницах {page_list(unread)}. "
+                 f"Страниц с доступным текстом — {pages - len(unread)} из {pages}")
+    elif coverage.get("partial"):
+        intro = f"Проверка неполная. Обработано страниц — {pages}"
+    else:
+        intro = f"Проверено {pages} {plural(pages, 'страница', 'страницы', 'страниц')}"
     if not findings:
-        return f"Проверено {pages} {plural(pages, 'страница', 'страницы', 'страниц')}. Замечаний не найдено: текст и данные документа согласованы."
+        if coverage.get("excluded"):
+            return f"{intro}. Найдено замечаний — {coverage['found']}. После отбора в отчет не включено ни одного."
+        if unread or coverage.get("partial"):
+            return f"{intro}. В отчете нет замечаний."
+        return f"{intro}. Выполненные проверки не выявили замечаний."
     a = sum(1 for f in findings if f["type"] == AUTHOR)
     sysm = sorted([f for f in findings if f.get("systemic")], key=lambda f: -f["systemic"])[:3]
     n = len(findings)
-    parts = [f"Проверено {pages} {plural(pages, 'страница', 'страницы', 'страниц')}, найдено {n} "
+    selected = "после отбора " if coverage.get("excluded") else ""
+    parts = [(f"{intro}, {selected}найдено {n} "
              f"{plural(n, 'замечание', 'замечания', 'замечаний')}, из них {a} {plural(a, 'требует', 'требуют', 'требуют')} "
-             "решения автора."]
+             "решения автора.")]
     if sysm:
         parts.append("Системные дефекты: " + "; ".join(
             f"{LABELS.get(f.get('rule'), f['type'].lower())} ({f['systemic']} {plural(f['systemic'], 'место', 'места', 'мест')})"
@@ -281,14 +307,33 @@ def report_findings(state, st):
 
 def build_report(job_dir, state, st, log):
     """Пишет findings.json из состояния задания, собирает DOCX, проверяет, делает доп. форматы."""
+    job_dir = os.path.abspath(job_dir)
+    original = office.checked_source(job_dir, state)
+    export_dir = os.path.join(job_dir, "exports")
+    if os.path.islink(export_dir):
+        raise RuntimeError("Некорректный каталог отчетов")
+    os.makedirs(export_dir, exist_ok=True)
+    state["report_options"] = {k: st[k] for k in ("report_reviewed_only", "report_include_author") if k in st}
     fl = report_findings(state, st)
     meta = dict(state["meta"])
+    coverage = state.setdefault("coverage", {})
+    if "checked_pages" not in coverage:  # состояние, созданное до введения учета охвата
+        pf = state.get("preflight") or {}
+        unread = sorted((set(pf.get("scans") or []) | set(pf.get("curves") or [])) - set(pf.get("ocr_done") or []))
+        coverage.update(unread_pages=unread, checked_pages=max(0, state.get("pages", 0) - len(unread)),
+                        partial=bool(unread or state.get("warnings")))
+    found = len(state["findings"])
+    coverage.update(found=found, included=len(fl), excluded=found - len(fl))
     a = sum(1 for f in fl if f["type"] == AUTHOR)
-    meta["totals"] = f"Всего замечаний: {len(fl)} (из них ошибок — {len(fl) - a}, требует проверки автором — {a})"
-    if st.get("report_summary_auto", True) and not state.get("summary_edited"):
-        meta["summary"] = yo(make_summary(fl, state.get("pages", 0), (state.get("preflight") or {}).get("curves")))
-        state["meta"]["summary"] = meta["summary"]     # страница задания показывает тот же итог, что в отчете
+    meta["totals"] = (f"Найдено замечаний: {found}. В отчете: {len(fl)} "
+                      f"(из них ошибок — {len(fl) - a}, требует проверки автором — {a}). "
+                      f"Исключено: {coverage['excluded']}.")
+    if not state.get("summary_edited") and (st.get("report_summary_auto", True) or coverage.get("partial")
+                                            or coverage["excluded"]):
+        meta["summary"] = yo(make_summary(fl, state.get("pages", 0), (state.get("preflight") or {}).get("curves"),
+                                          coverage))
     meta = {k: ([clean(x) for x in v] if isinstance(v, list) else clean(v)) for k, v in meta.items()}
+    state["meta"].update(meta)
     rejected = list(state.get("rejected", []))
     # убранные из отчета замечания не должны оставлять кандидатов неразобранными
     for f in state["findings"]:
@@ -296,10 +341,12 @@ def build_report(job_dir, state, st, log):
             rejected.append({"text": f["src"], "reason": "замечание отклонено корректором или исключено настройками"})
     data = {"document": meta,
             "findings": [{k: clean(f[k]) for k in ("page", "clause", "type", "src", "bad", "fix", "good", "note")} for f in fl],
-            "rejected": rejected, "reviewed": state.get("reviewed", [])}
+            "rejected": rejected, "reviewed": state.get("reviewed", []),
+            "skipped_categories": state.get("skipped_categories", []), "coverage": coverage}
     from .. import core
     core.write_json_atomic(os.path.join(job_dir, "findings.json"), data, indent=1)   # не обрезается на месте
-    base = state["report_base"]
+    # Исходники, рабочие файлы LibreOffice и имена, заданные пользователем, не пересекаются.
+    base = os.path.join("exports", report_name({"report_filename": "{name}"}, state["report_base"], 0))
     docx = base + ".docx"
     code, out, err = sh([os.path.join(SCRIPTS, "build.py"), "findings.json", docx], job_dir)
     if code:
@@ -308,7 +355,8 @@ def build_report(job_dir, state, st, log):
                 "error": "отчет DOCX не собран: " + ((err.strip().splitlines() or ["ошибка сборки"])[-1])[:300]}
     code, out, err = sh([os.path.join(SCRIPTS, "verify.py"), docx, "findings.json", "dump.json"], job_dir)
     ver = parse_verify(out)
-    open(os.path.join(job_dir, "verify.log"), "w", encoding="utf-8").write(out + err)
+    with open(os.path.join(job_dir, "verify.log"), "w", encoding="utf-8") as fh:
+        fh.write(out + err)
     log(f"Машинная проверка оформления: {ver['passed']}/{ver['total']} " + ("PASS" if ver["ok"] else "— есть нарушения"))
     if not ver["total"]:
         log("⚠ машинная проверка не выдала результата: " + ((err or out).strip().splitlines() or ["нет вывода"])[-1][:300])
@@ -331,15 +379,14 @@ def build_report(job_dir, state, st, log):
             log(f"PDF с пометками: подсвечено {n} из {len(fl)} замечаний")
         except Exception as e:  # noqa
             log(f"PDF с пометками не создан: {e}")
-    src = office.find_source(job_dir)
-    if src and "docx_review" in fm:
+    if original.endswith(office.OFFICE_EXT) and "docx_review" in fm:
         try:
             from . import docx_review
-            work = src
-            if not src.lower().endswith(".docx"):
+            work = original
+            if not original.lower().endswith(".docx"):
                 work = os.path.join(job_dir, "source_converted.docx")
                 if not os.path.exists(work):
-                    office.to_docx(src, work)
+                    office.to_docx(original, work)
             name = base + "_рецензия.docx"
             nc, nch, miss = docx_review.review(work, fl, os.path.join(job_dir, name),
                                                author=st.get("review_author") or "Корректор")
@@ -348,6 +395,7 @@ def build_report(job_dir, state, st, log):
                 f"не найдено в тексте {miss}")
         except Exception as e:  # noqa
             log(f"Правки в исходном Word не созданы: {e}")
+    office.checked_source(job_dir, state)
     ver["files"] = files
     ver["count"] = len(fl)
     return ver
@@ -367,6 +415,7 @@ class _Stage:
 
     def __init__(self, log, warnings, should_stop):
         self.log, self.warnings, self.should_stop = log, warnings, should_stop
+        self.completed = set()
 
     def __call__(self, title, fn, *a, empty=None, quiet=False, **kw):
         if self.should_stop():
@@ -383,6 +432,7 @@ class _Stage:
             self.log(f"  ⚠ «{title}» пропущено из-за ошибки: {e.__class__.__name__}: {str(e)[:300]}")
             self.warnings.append(f"{title} (ошибка: {str(e)[:120] or e.__class__.__name__})")
             return empty
+        self.completed.add(fn)
         n = None
         if quiet:
             pass
@@ -396,19 +446,20 @@ class _Stage:
 
 
 def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop=None):
+    job_dir = os.path.abspath(job_dir)
     status = status or (lambda m: None)
     should_stop = should_stop or (lambda: False)
     warnings = []
     stage = _Stage(log, warnings, should_stop)
+    source = {"source_name": st.get("_source_name") or "", "source_sha256": st.get("_source_sha256") or ""}
+    original = office.checked_source(job_dir, source)
+    source["source_name"] = os.path.basename(original)
     pdf = os.path.join(job_dir, "source.pdf")
     if not os.path.exists(pdf):
-        src = office.find_source(job_dir)
-        if not src:
-            raise RuntimeError("Исходный файл не найден")
         progress(0.02, "Преобразование документа в PDF (LibreOffice)")
         t = time.time()
-        office.to_pdf(src, pdf)
-        log(f"Документ {os.path.basename(src)} преобразован в PDF за {dur(time.time() - t)}")
+        office.to_pdf(original, pdf)
+        log(f"Документ {os.path.basename(original)} преобразован в PDF за {dur(time.time() - t)}")
     try:
         with pymupdf.open(pdf) as _d:
             if _d.needs_pass and not _d.authenticate(""):
@@ -416,8 +467,8 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
             if _d.page_count == 0:
                 raise RuntimeError("В PDF нет страниц")
             meta = _d.metadata or {}
-            info = [f"PDF: {_d.page_count} {plural(_d.page_count, 'страница', 'страницы', 'страниц')}, "
-                    f"{_mb(os.path.getsize(pdf))} МБ"]
+            info = [(f"PDF: {_d.page_count} {plural(_d.page_count, 'страница', 'страницы', 'страниц')}, "
+                    f"{_mb(os.path.getsize(pdf))} МБ")]
             if meta.get("format"):
                 info.append(meta["format"])
             if meta.get("creator") or meta.get("producer"):
@@ -447,12 +498,14 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
     code, out, err = sh([os.path.join(SCRIPTS, "extract.py"), pdf], job_dir,
                         env={"KORREKTOR_HANGING_WORDS": st.get("hanging_words") or ""}, should_stop=should_stop,
                         on_progress=extract_prog)
-    open(os.path.join(job_dir, "extract.log"), "w", encoding="utf-8").write(out + err)
+    with open(os.path.join(job_dir, "extract.log"), "w", encoding="utf-8") as fh:
+        fh.write(out + err)
     if code:
         tail = (err.strip().splitlines() or ["нет текстового слоя"])[-1]
         log("Разбор PDF завершился с ошибкой. Последние строки вывода:\n" + "\n".join(err.strip().splitlines()[-12:]))
         raise RuntimeError("Не удалось разобрать PDF: " + tail[:300])
-    dump = json.load(open(os.path.join(job_dir, "dump.json"), encoding="utf-8"))
+    with open(os.path.join(job_dir, "dump.json"), encoding="utf-8") as fh:
+        dump = json.load(fh)
     npages = dump.get("pages_count", 0)
     if npages > int(st.get("max_pages") or 10 ** 6):
         raise RuntimeError(f"Документ длиннее {st.get('max_pages')} страниц (настройка «Максимум страниц»)")
@@ -490,7 +543,7 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
 
     pf = None
     scans, ocr_done = [], []
-    if st.get("preflight_enabled", True):
+    if st.get("preflight_enabled", True) or st.get("ocr_enabled"):
         progress(0.18, "Технический контроль PDF")
         pf = stage("Технический контроль PDF", preflight.preflight, pdf, st, dump)
         if pf:
@@ -503,9 +556,23 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
                                  empty=[], quiet=True) or []
                 if ocr_done:
                     log(f"OCR: распознаны страницы {page_list(ocr_done)}")
-                    json.dump(dump, open(os.path.join(job_dir, "dump.json"), "w", encoding="utf-8"), ensure_ascii=False)
+                if "ocr" in dump:
+                    with open(os.path.join(job_dir, "dump.json"), "w", encoding="utf-8") as out:
+                        json.dump(dump, out, ensure_ascii=False)
             elif scans:
                 log(f"⚠ страницы без текстового слоя: {page_list(scans)} — их текст не проверяется (OCR выключен)")
+            failed = dump.get("ocr", {}).get("failed", [])
+            if scans and st.get("ocr_enabled") and preflight.ocr_pages not in stage.completed:
+                failed = sorted(set(scans) - set(ocr_done))
+            pf.update(ocr_done=ocr_done, ocr_failed=failed,
+                      ocr_skipped=sorted(set(scans) - set(ocr_done) - set(failed)))
+            if failed:
+                warnings.append("ошибка OCR на стр. " + page_list(failed))
+    unread = {p["pdf_page"] for p in dump["lines"] if not preflight.has_text(p)}
+    unread.update(set(scans) - set(ocr_done))
+    unread.update((pf or {}).get("curves", []))
+    if unread:
+        warnings.append("текст не прочитан на стр. " + page_list(unread))
     style_res = None
     if st.get("style_enabled", True):
         progress(0.22, "Стандарт оформления: шрифты, кегли, цвета, поля")
@@ -535,12 +602,16 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
                 f"{len(images_res.get('duplicates') or [])}")
     idx = PageIndex(dump)
     passes = set(st.get("passes") or [])
+    if not passes:
+        warnings.append("все проходы проверки по правилам отключены")
     hits, rejected = [], []
     progress(0.25, "Правила: типографика, алфавиты, висячие предлоги")
     log(f"Правила (проходы: {', '.join(sorted(passes)) or 'нет'}):")
     if "text" in passes:
         hits += stage("типографика", autofix.typography, idx, st, empty=[]) or []
         hits += stage("знак процента", autofix.percent, idx, st, empty=[]) or []
+    from . import layout
+    hits += stage("пунктуация списков и переносы", layout.check, idx, st, passes, empty=[]) or []
     if "layout" in passes and st.get("hanging_check", True):
         h, r = stage("висячие предлоги", autofix.hanging, idx, dump, st, empty=([], [])) or ([], [])
         hits += h
@@ -561,6 +632,9 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
         hits += stage("словарь (Hunspell)", spell.hunspell, idx, st, log, empty=[]) or []
         hits += stage("грамматика (LanguageTool)", spell.languagetool, idx, st, log, should_stop, empty=[]) or []
     log(f"Правила и словарь: {len(hits)} находок")
+    for h in hits:
+        if idx.pages.get(h["page"], {}).get("ocr"):
+            h["manual"] = True
     findings, rej2 = autofix.build_findings(hits, int(st.get("systemic_threshold") or 5))
     rejected += rej2
     log(f"После объединения повторов и системных дефектов: {len(findings)} "
@@ -598,9 +672,10 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
             added += 1
         if ai:
             log(f"ИИ: добавлено замечаний {added} (совпадающих с правилами пропущено {len(ai) - added})")
-    elif mode == "rules_ai":
-        log("ИИ не подключен — выполнена только проверка правилами")
 
+    for f in findings:
+        if idx.pages.get(f["page"], {}).get("ocr"):
+            f["manual"] = True
     findings = autofix.dedupe(findings)
     if not st.get("author_review_on_doubt", True):
         findings = [f for f in findings if f["type"] != AUTHOR or f.get("rule") in ("table", "toc", "requisites")]
@@ -610,25 +685,47 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
         raise Cancelled()
     t = time.time()
     cov = Coverage(findings, rejected)
+    disabled = set()
+    disabled_categories = {}
+
+    def skip_tokens(category, tokens):
+        tokens = set(tokens)
+        if tokens:
+            disabled_categories[category] = len(tokens)
+            disabled.update(tokens)
+
+    if autofix.alphabets not in stage.completed:
+        skip_tokens("смешение алфавитов", dump.get("mixed_alphabet_tokens", {}))
+        skip_tokens("отдельные латинские буквы", (r["text"] for r in dump.get("latin_single_letters", [])))
+    if autofix.hanging not in stage.completed:
+        skip_tokens("висячие предлоги", (" ".join(r["tail"].split()[-2:]) for r in dump.get("dangling_prepositions", [])))
+    for key, flag, label in (("number_unit_no_gap", "typo_unit", "число слитно с единицей"),
+                             ("cyrillic_times_sign", "typo_times", "кириллическая х в размерах")):
+        if autofix.typography not in stage.completed or not st.get(flag):
+            skip_tokens(label, (r["text"] for r in dump.get(key, [])))
     n_author = n_rej = 0
     for tok in sorted(candidates(dump)):
         if cov.has(tok):
+            continue
+        if tok in disabled:
+            rejected.append({"text": tok, "reason": "проверка правила отключена или не выполнена"})
+            n_rej += 1
             continue
         pages = []
         for k in TOKEN_LISTS:
             v = dump.get(k)
             if isinstance(v, dict) and tok in v:
-                pages = v[tok]
+                pages = list(v[tok])
             elif isinstance(v, list):
                 pages += [r["page"] for r in v if r.get("text") == tok]
         pages += [r["page"] for r in dump.get("dangling_prepositions", []) if " ".join(r["tail"].split()[-2:]) == tok]
         page = pages[0] if pages else 1
-        zone, ln = idx.locate(page, tok)
+        _zone, ln = idx.locate(page, tok)
         src = autofix.window(yo(ln["text"]), yo(tok)) if ln else ""
         if st.get("unresolved_candidates", "author") == "author" and ln and yo(tok) in src:
-            findings.append(dict(page=page, clause="текст", type=AUTHOR, src=src, bad=yo(tok), fix="—", good="—",
-                                 note=f"Кандидат машинной проверки «{yo(tok)}» не подтвержден автоматически; "
-                                      "место требует решения корректора или автора.", rule="candidate"))
+            findings.append({"page": page, "clause": "текст", "type": AUTHOR, "src": src, "bad": yo(tok), "fix": "—", "good": "—",
+                                 "note": f"Кандидат машинной проверки «{yo(tok)}» не подтвержден автоматически; "
+                                      "место требует решения корректора или автора.", "rule": "candidate"})
             cov.add(src)
             n_author += 1
         else:                                          # нет дословного совпадения (пробелы) — в rejected, иначе проверка 20
@@ -641,14 +738,19 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
             f"отклоненных ({dur(time.time() - t)})")
 
     # категории п. 3.4.2 → reviewed
-    reviewed = []
+    reviewed, skipped = [], []
     cats = {k: v for k, v in dump.get("typography", {}).items() if v}
     for key, nm in CAT_NAMES.items():
         if dump.get(key):
             cats[nm] = dump[key]
     for nm, items in cats.items():
-        reviewed.append({"category": nm, "result": f"Проверено автоматически: {len(items)} кандидатов; дефекты вынесены "
-                                                  "в замечания по правилам сервиса, остальное — не дефекты."})
+        rule = autofix.data_checks if nm in CAT_NAMES.values() else autofix.typography
+        if rule in stage.completed and st.get(CAT_SETTINGS.get(nm)):
+            reviewed.append({"category": nm, "result": f"Проверено автоматически. Кандидатов: {len(items)}."})
+        else:
+            skipped.append({"category": nm, "count": len(items), "reason": "правило отключено или не выполнено"})
+    skipped.extend({"category": nm, "count": count, "reason": "правило отключено или не выполнено"}
+                   for nm, count in disabled_categories.items() if nm not in cats)
     thr = int(st.get("learn_reject_threshold") or 0)
     if thr:
         try:
@@ -669,6 +771,10 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
     for i, f in enumerate(findings, 1):
         f.setdefault("status", "new")
         f["id"] = i
+        if idx.pages.get(f["page"], {}).get("ocr"):
+            # Исправление сканированного текста требует сверки с оригиналом.
+            f["manual"] = True
+            f["edits"] = []
     by_src = {}
     for f in findings:
         k = "ИИ" if f.get("rule") == "ai" else "кандидаты" if f.get("rule") == "candidate" else "правила"
@@ -679,9 +785,14 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
     gap = llm.not_checked(ai_report)
     if gap:
         meta["header_lines"].append(clean(yo(gap))[:600])
+    if skipped:
+        meta["header_lines"].append("Пропущены категории: " + ", ".join(item["category"] for item in skipped))
     if warnings:
-        meta["header_lines"].append(clean(yo("Не выполнены из-за ошибки: " + "; ".join(warnings)))[:600])
-    state = {"findings": findings, "rejected": rejected, "reviewed": reviewed, "meta": meta,
+        meta["header_lines"].append(clean(yo("Ограничения проверки: " + "; ".join(warnings)))[:600])
+    coverage = {"checked_pages": npages - len(unread), "unread_pages": sorted(unread),
+                "partial": bool(unread or gap or warnings or skipped or disabled or not passes)}
+    state = {**source, "findings": findings, "rejected": rejected, "reviewed": reviewed, "meta": meta,
+             "coverage": coverage, "skipped_categories": skipped,
              "pages": dump.get("pages_count", 0), "preflight": pf, "running": dump.get("running_titles", {}) if st.get("check_running", True) else {},
              "page_refs": dump.get("page_refs", []), "report_base": report_name(st, name, job_id),
              "style": _yo_all(style_res), "products": _yo_all(products_res), "images": _yo_all(images_res),

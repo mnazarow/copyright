@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Скрипт правок для Adobe InDesign (ExtendScript, .jsx).
 
 Каталоги верстают в InDesign, а на проверку присылают PDF. Скрипт переносит результат корректуры обратно в макет:
@@ -16,20 +15,10 @@ import datetime as dt
 import json
 import re
 
+from . import edits
 from .common import AUTHOR
 
 CTX = 14            # знаков окружения слева и справа для выбора нужного места
-
-
-def _parts(f):
-    """Объединенное замечание «a … b» → отдельные места (как в правках Word)."""
-    bads = [b for b in (f.get("bad") or "").split(" … ") if b.strip()]
-    if len(bads) <= 1:
-        return [(f.get("bad") or "", f.get("good") or "")]
-    goods = (f.get("good") or "").split(" … ")
-    if len(goods) == len(bads):
-        return list(zip(bads, goods))
-    return [(b, "") for b in bads]
 
 
 def items(findings, accepted_only=False):
@@ -38,20 +27,28 @@ def items(findings, accepted_only=False):
     for n, f in enumerate(findings, 1):
         if f.get("status") == "rejected" or (accepted_only and f.get("status") != "accepted"):
             continue
-        src = (f.get("src") or "").replace("…", " ").strip()
+        src, ops = edits.for_export(f)
         author = f.get("type") == AUTHOR
-        for bad, good in _parts(f):
+        short_fix = (not f.get("rule") and "edits" not in f and len(ops) == 1
+                     and f.get("fix") == f.get("good") and src != f.get("bad"))
+        if not ops:
+            bad = (f.get("bad") or "").split(" … ")[0]
+            pos = (f.get("src") or src).find(bad)
+            if pos >= 0:
+                bad = src[pos:pos + len(bad)]
+            ops = [{"start": pos, "old": bad, "new": ""}]
+        for op in reversed(ops):
+            bad, good, i = op["old"], op["new"], op["start"]
             if not bad.strip() or bad.strip() in ("—", "-", "–"):
                 continue
-            i = src.find(bad)
             pre, post = (src[max(0, i - CTX):i], src[i + len(bad):i + len(bad) + CTX]) if i >= 0 else ("", "")
             fix = not author and good not in ("", "—") and good != bad
-            note = f"{(f.get('type') or '').rstrip('.')}. "
-            if not author and f.get("fix") not in (None, "", "—"):
-                note += f"Как правильно: {f['fix'].rstrip(' .')}. "
-            note += f.get("note") or ""
+            note = edits.explanation(f)
             out.append({"n": n, "page": int(f.get("page") or 0), "bad": bad, "good": good if fix else "",
                         "pre": pre, "post": post, "fix": fix, "note": note.strip()[:900],
+                        "quote": src if fix and not short_fix else "", "marker": f.get("marker") or "",
+                        "point": f.get("rule") == "list_end",
+                        "offset": len(src[:i].encode("utf-16-le")) // 2,
                         "status": f.get("status") or "new"})
     return out
 
@@ -65,10 +62,10 @@ def _ascii_js(text):
         if o < 128:
             out.append(ch)
         elif o <= 0xFFFF:
-            out.append("\\u%04x" % o)
+            out.append(f"\\u{o:04x}")
         else:                                          # вне BMP — суррогатная пара
             o -= 0x10000
-            out.append("\\u%04x\\u%04x" % (0xD800 + (o >> 10), 0xDC00 + (o & 0x3FF)))
+            out.append(f"\\u{0xD800 + (o >> 10):04x}\\u{0xDC00 + (o & 0x3FF):04x}")
     return "".join(out)
 
 
@@ -82,7 +79,7 @@ var KORREKTOR = {
   items: %(items)s
 };
 
-function kNorm(s) { return String(s).replace(/[\s   ​­]+/g, " "); }
+function kNorm(s) { return String(s).replace(/[\s\u00a0\u2009\u202f\u200b\u00ad]+/g, " "); }
 
 function kEscFind(s) { return String(s).replace(/\^/g, "^^"); }   // «^» — служебный знак поиска InDesign
 
@@ -139,6 +136,39 @@ function kCondition(doc, name, color) {
   return doc.conditions.add({name: name, indicatorColor: color, indicatorMethod: ConditionIndicatorMethod.USE_HIGHLIGHT});
 }
 
+function kSameStory(a, b) {
+  return a === b || (a.id !== undefined && a.id === b.id);
+}
+
+function kHasMarker(t, marker) {
+  if (!marker || !t.index) { return false; }
+  try {
+    var prefix = t.parentStory.characters.itemByRange(Math.max(0, t.index - marker.length - 16), t.index - 1).contents;
+    if (typeof prefix !== "string") { prefix = prefix.join(""); }
+    return prefix.replace(/\s+$/, "").slice(-marker.length) === marker;
+  } catch (e) { return false; }
+}
+
+function kTarget(doc, it) {
+  var matches = kCandidates(doc, it.quote), q = null, i;
+  if (!matches.length) { return null; }
+  for (i = 0; i < matches.length; i++) {
+    var t = matches[i];
+    if (matches.length > 1 && !kHasMarker(t, it.marker)) { continue; }
+    if (q || String(t.contents) !== it.quote) { return "ambiguous"; }
+    q = t;
+  }
+  if (!q) { return "ambiguous"; }
+  // findText возвращает Text. Коллекция characters.itemByRange может дать массив contents.
+  var hits = it.bad === it.quote ? [q] : kCandidates(doc, it.bad);
+  for (i = 0; i < hits.length; i++) {
+    var hit = hits[i];
+    if (hit.index === q.index + it.offset && kSameStory(q.parentStory, hit.parentStory) &&
+        String(hit.contents) === it.bad) { return hit; }
+  }
+  return "ambiguous";
+}
+
 function kNote(t, text) {
   try { var n = t.insertionPoints[0].notes.add(); n.texts[0].contents = text; return true; } catch (e) { return false; }
 }
@@ -159,22 +189,59 @@ function kAsk() {
 
 function kRun(opt) {
   var doc = app.activeDocument, log = [], cnt = {fixed: 0, marked: 0, already: 0, missing: 0, ambiguous: 0};
+  // Разрешаем все адреса до записи: вторая цитата может включать текст первой правки.
+  var pending = [], blocked = {}, edges = [];
   var cFixed = opt.mark ? kCondition(doc, "Корректор: исправлено", UIColors.GRASS_GREEN) : null;
   var cCheck = opt.mark ? kCondition(doc, "Корректор: проверить", UIColors.YELLOW) : null;
   for (var i = 0; i < KORREKTOR.items.length; i++) {
     var it = KORREKTOR.items[i], head = "№ " + it.n + " (стр. " + it.page + ") «" + it.bad + "»";
     if (opt.accepted && it.status !== "accepted") { continue; }
-    var t = kPick(doc, it, it.bad);
-    if (t === "ambiguous") { cnt.ambiguous++; log.push(head + ": несколько похожих мест — не изменено"); continue; }
+    var t, allowFix = it.fix && opt.fix;
+    if (it.quote) {
+      t = kTarget(doc, it);
+      if (t === null && !it.point) {
+        allowFix = false;
+        t = kPick(doc, it, it.bad);
+      }
+    } else { t = kPick(doc, it, it.bad); }
+    if (!allowFix || !t || t === "ambiguous") { blocked[it.n] = true; }
+    if (t === "ambiguous") { cnt.ambiguous++; log.push(head + ": несколько похожих мест — не изменено. " + it.note); continue; }
     if (t === null) {
-      var g = it.fix ? kPick(doc, it, it.good) : null;
+      var corrected = it.point && it.quote ? it.quote.slice(0, -1) + it.good : it.good;
+      var g = it.fix ? kPick(doc, it, corrected) : null;
       if (g && g !== "ambiguous") { cnt.already++; log.push(head + ": уже исправлено"); }
       else { cnt.missing++; log.push(head + ": не найдено в макете"); }
       continue;
     }
-    if (it.fix && opt.fix) {
+    pending.push({it: it, head: head, range: t, start: t.index, story: t.parentStory});
+  }
+
+  // При реальном пересечении замен все операции обеих строк требуют ручной проверки.
+  pending.sort(function (a, b) { return b.start - a.start; });
+  var j, rec, edge;
+  for (i = 0; i < pending.length; i++) {
+    rec = pending[i];
+    for (j = 0; j < edges.length; j++) {
+      edge = edges[j];
+      if (!kSameStory(edge.story, rec.story)) { continue; }
+      if (rec.start + rec.it.bad.length > edge.start) {
+        blocked[edge.it.n] = true;
+        blocked[rec.it.n] = true;
+      }
+      break;
+    }
+    edges[j] = rec;
+  }
+  // Справа налево: до каждого адреса остается столько же символов, сколько в оригинале.
+  for (i = 0; i < pending.length; i++) {
+    rec = pending[i]; it = rec.it; head = rec.head; t = rec.range;
+    if (!blocked[it.n]) {
       try {
-        var start = t.index, story = t.parentStory;
+        var start = rec.start, story = rec.story;
+        if (t.index !== start || String(t.contents) !== it.bad || !kSameStory(story, t.parentStory)) {
+          blocked[it.n] = true;
+          cnt.ambiguous++; log.push(head + ": адрес изменился — не изменено"); continue;
+        }
         t.contents = it.good;
         if (it.good.length > 0) {
           var nt = story.characters.itemByRange(start, start + it.good.length - 1);

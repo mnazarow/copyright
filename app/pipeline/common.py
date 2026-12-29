@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Общие функции конвейера: тексты страниц, поиск цитат, нормализация."""
 import collections
 import contextlib
@@ -196,7 +195,7 @@ class PageIndex:
             items += [("head", i, {"text": t}) for i, t in enumerate(p.get("head", []))]
             items += [("foot", i, {"text": t}) for i, t in enumerate(p.get("foot", []))]
             self.pages[p["pdf_page"]] = {
-                "lines": p["lines"], "items": items,
+                "lines": p["lines"], "items": items, "ocr": bool(p.get("ocr")),
                 "norm": norm(" ".join(body + p.get("head", []) + p.get("foot", []))),
             }
 
@@ -236,13 +235,18 @@ class PageIndex:
 
 def window(text, match, max_words=15, min_words=3):
     """Цитата 3–15 слов вокруг фрагмента match в строке text (дословно из строки)."""
+    return window_at(text, match, text.find(match), max_words, min_words)[0]
+
+
+def window_at(text, match, start, max_words=15, min_words=3):
+    """Цитата вокруг конкретного вхождения и смещение в ней, с учетом пробелов в начале строки."""
+    i = start - (len(text) - len(text.lstrip()))
     text = text.strip()
-    i = text.find(match)
-    if i < 0:
-        return text
+    if i < 0 or not text.startswith(match, i):
+        return text, -1
     words = list(re.finditer(r"\S+", text))
     if len(words) <= max_words:
-        return text
+        return text, i
     # индексы слов, пересекающих фрагмент
     a = next((k for k, w in enumerate(words) if w.end() > i), 0)
     b = next((k for k, w in enumerate(words) if w.start() >= i + len(match)), len(words)) - 1
@@ -252,7 +256,8 @@ def window(text, match, max_words=15, min_words=3):
         hi -= 1
     while hi - lo + 1 > max_words and lo < a:
         lo += 1
-    return text[words[lo].start():words[hi].end()]
+    left = min(words[lo].start(), i)
+    return text[left:max(words[hi].end(), i + len(match))], i - left
 
 
 def page_list(pages, limit=12):

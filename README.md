@@ -17,7 +17,7 @@ XLSX и JSON. Отчет собирается и проверяется кодо
 ## Установка одной командой
 
 ```bash
-sudo bash korrektor-1.7.0-installer.sh            # самораспаковывающийся установщик
+sudo bash korrektor-1.7.2-installer.sh            # самораспаковывающийся установщик
 # или из распакованной папки:
 sudo bash scripts/install.sh
 ```
@@ -69,9 +69,11 @@ scripts/        install.sh, update.sh, uninstall.sh, make_bundle.sh, gen_setting
 
 ```bash
 python3 -m venv venv && . venv/bin/activate && pip install -r requirements.txt
-KORREKTOR_DATA=./data KORREKTOR_ADMIN_PASSWORD=dev uvicorn app.main:app --reload --port 8080
+KORREKTOR_DATA="$PWD/data" KORREKTOR_ADMIN_PASSWORD=dev uvicorn app.main:app --reload --port 8080
 bash scripts/make_bundle.sh      # dist/korrektor-<версия>.tar.gz и установщик
 ```
+
+Используйте пароль из примера только при локальной разработке. При обязательном входе служба требует непустой `KORREKTOR_ADMIN_PASSWORD`. Для каждого каталога данных запускайте один веб-процесс. Число параллельных проверок задается настройкой «Одновременных заданий».
 
 Сторонние компоненты: шрифты Roboto и Roboto Condensed (Apache License 2.0), Mermaid (MIT), Chart.js (MIT), PyMuPDF (AGPL-3.0),
 python-docx, FastAPI, Hunspell, LanguageTool (LGPL, по желанию), Tesseract (Apache 2.0, по желанию).

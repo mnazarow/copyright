@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Общие заготовки тестов: временная папка данных, синтетический PDF с известными ошибками."""
 import os
 import sys
@@ -13,7 +12,7 @@ os.environ["KORREKTOR_DATA"] = _DATA
 os.environ["KORREKTOR_ADMIN_PASSWORD"] = "тест-пароль"
 os.environ.pop("KORREKTOR_SECRET", None)
 
-FONT = next((p for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+FONT = next((p for p in (os.path.join(ROOT, "app/static/fonts/DejaVuSans.ttf"), "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
                          "/usr/share/fonts/dejavu/DejaVuSans.ttf",
                          "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf") if os.path.exists(p)), None)
 
