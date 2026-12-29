@@ -291,16 +291,16 @@ for p in pages:
             if titles.count(title) > 1:
                 continue                      # повторяющийся подзаголовок («Состав блока») не сверяется
             where = [q for q, t in heads.items() if q != p["pdf_page"] and title.lower()[:25] in t.lower()]
-            if num > doc.page_count:
+            if not 1 <= num <= doc.page_count:
                 toc_issues.append({"page": p["pdf_page"], "text": title, "printed": num, "found": where,
                                    "kind": "страницы нет в файле"})
             elif where and num not in where:
                 toc_issues.append({"page": p["pdf_page"], "text": title, "printed": num, "found": where,
                                    "kind": "заголовок найден на других страницах"})
     body = " ".join(ln["text"] for ln in p["lines"])
-    for m in re.finditer(r"(?:см\.|на|в|по)\s+стр\.\s*(\d{1,3})", body):
+    for m in re.finditer(r"\b(?:см\.|на|в|по)\s+стр\.\s*(\d{1,6})\b", body, re.IGNORECASE):
         page_refs.append({"page": p["pdf_page"], "text": m.group(0), "target": int(m.group(1)),
-                          "exists": int(m.group(1)) <= doc.page_count})
+                          "exists": 1 <= int(m.group(1)) <= doc.page_count})
 
 # --- колонтитулы: все варианты с диапазонами страниц, для просмотра глазами ---
 running = {}

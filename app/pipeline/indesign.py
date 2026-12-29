@@ -170,6 +170,8 @@ function kSigns(doc) {
         chars = hit.parentStory.characters;
         raw = chars.itemByRange(Math.max(0, hit.index - span), hit.index).contents;
         if (typeof raw !== "string") { raw = raw.join(""); }
+        // Ссылка «См. раздел 1. ...» не является началом нумерованного пункта.
+        raw = raw.replace(/[\r\n](?=\s*(?:\d{1,3}|[А-Яа-яЁё])[.)]\s)/g, " | ");
         prefix = kListText(raw).slice(0, -1);
         signs.push({hit: hit, completed: j === 1, prefix: prefix,
                     compact: raw.indexOf("\u202f") < 0 ? "" : kListText(raw.replace(/\u202f/g, "")).slice(0, -1)});
@@ -182,17 +184,22 @@ function kSigns(doc) {
 function kPoint(signs, it) {
   var stem = kListText(it.quote).slice(0, -1), marked = null, plain = null, duplicate = false, completed = false;
   if (!signs || !stem) { return "ambiguous"; }
-  var truncated = stem.split(" ").length >= 10, hasMarker = false;
+  var truncated = stem.split(" ").length >= 10, hasMarker = false, markedDone = false;
+  var joined = stem.replace(/ /g, "");
   for (var i = 0; i < signs.length; i++) {
     var s = signs[i], prefix = s.prefix.slice(-stem.length) === stem ? s.prefix : s.compact;
     if (it.marker && s.prefix.indexOf(it.marker) >= 0) { hasMarker = true; }
+    // Вместе со знаком мог измениться пробел у единицы измерения: «5л.» → «5 л;».
+    // Учитываем только как запрет повторной замены, не как адрес новой правки.
+    if (s.completed && s.prefix.replace(/ /g, "").slice(-joined.length) === joined) { completed = true; }
     if (prefix.slice(-stem.length) !== stem) { continue; }
     var before = prefix.slice(0, -stem.length), prev = before.replace(/ +$/, "");
-    var explicit = it.marker && (prev === it.marker || prev.slice(-it.marker.length - 1) === " " + it.marker);
+    var suffix = (it.marker.length === 1 ? " " : "| ") + it.marker;
+    var explicit = it.marker && (prev === it.marker || prev.slice(-suffix.length) === suffix);
     if (!explicit && before && before.slice(-1) !== " ") { continue; }
     if (truncated && it.marker && before.lastIndexOf(it.marker + " ") >= 0 &&
         !/[.;|]/.test(before.slice(before.lastIndexOf(it.marker + " ") + it.marker.length))) { explicit = true; }
-    if (s.completed) { completed = true; continue; }
+    if (s.completed) { completed = true; if (explicit) { markedDone = true; } continue; }
     if (explicit) {
       if (marked) { return "ambiguous"; }
       marked = s.hit;
@@ -202,6 +209,7 @@ function kPoint(signs, it) {
     }
   }
   // Повторный запуск не должен исправить оставшееся совпадение в обычном предложении.
+  if (markedDone && marked) { return "ambiguous"; }
   if (marked) { return marked; }
   if (completed) { return "already"; }
   return duplicate || (plain && hasMarker) ? "ambiguous" : plain;

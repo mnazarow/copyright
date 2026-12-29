@@ -102,6 +102,15 @@ def validate_state(state):
         ids.add(f["id"])
 
 
+def load_checked(jid):
+    """Получить решения для просмотра и правки без пересборки выгрузок. Вызывать под state_lock."""
+    state = core.load_state(jid)
+    validate_state(state)
+    if not state.get("report_base"):
+        raise Conflict("Состояние задания неполное. Повторите проверку документа")
+    return state
+
+
 def dump_requirements(state):
     """Для прежних заданий используем связь выгрузки с цитатами и охватом страниц."""
     if state.get("dump_sha256"):
@@ -139,7 +148,7 @@ def check_dump(file, requirements):
         raise Conflict("Отсутствуют текст или страницы в dump.json. Повторите проверку документа") from exc
 
 
-def rebuild(job, state, summary=None):
+def rebuild(job, state, summary=None, *, new_revision=False):
     jid = job["id"]
     if locked(job) or not state or job["status"] != "done":
         raise Conflict("Отчет недоступен для пересборки")
@@ -164,6 +173,10 @@ def rebuild(job, state, summary=None):
             name = os.path.basename(path)
             checksum = checksum or state.get("source_sha256") or _sha256(path).hex()
         state.update(source_name=name, source_sha256=checksum)
+        if new_revision:
+            # Прерванная сборка может оставить неполные файлы. Не выдавать их,
+            # но сохранить версию решений для повторной попытки из той же вкладки.
+            core.update_job(jid, report_revision=-1)
         v = run.build_report(core.job_dir(jid), state, st, lambda m: None)
     except (OSError, RuntimeError) as exc:
         raise Conflict("Пересборка не выполнена. Проверьте исходный файл и журнал задания") from exc
@@ -171,9 +184,10 @@ def rebuild(job, state, summary=None):
         raise Conflict(v.get("error") or "Отчет не собран")
     state["verify"] = v
     core.save_state(jid, state)
+    revision = job["revision"] + int(new_revision)
     core.update_job(jid, findings=v.get("count", 0), verify_ok=int(bool(v.get("ok"))),
                     verify_score=f"{v.get('passed', 0)}/{v.get('total', 0)}", error=v.get("error") or "",
-                    report_revision=job["revision"], source_name=name, source_sha256=checksum)
+                    revision=revision, report_revision=revision, source_name=name, source_sha256=checksum)
     return v
 
 

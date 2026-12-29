@@ -36,6 +36,7 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import groupby
 
 from .common import AUTHOR, TYPES, Cancelled, norm, plural, yo
+from .preflight import has_text
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROMPT_DIR = os.path.join(HERE, "prompts")
@@ -67,7 +68,7 @@ KIND_NAMES = {"network": "нет связи", "timeout": "тайм-аут", "aut
               "server": "сбой сервиса", "badrequest": "запрос отклонен", "context": "не помещается в контекст",
               "maxtokens": "лимит ответа", "memory": "память сервера модели", "format": "формат ответа",
               "cancelled": "остановлено", "other": "ошибка", "pages_limit": "лимит страниц",
-              "empty": "нет текста"}
+              "empty": "нет текста", "refused": "модель отказалась отвечать"}
 
 
 class AIError(Exception):
@@ -333,10 +334,19 @@ def _stream_error(msg, etype=""):
 # ------------------------------------------------------------------ чтение потокового ответа
 def _read_stream(st, resp, acc):
     """Разбор потокового ответа провайдера: текст копится в acc["parts"], время последних данных — в acc["last"]."""
+    try:
+        _read_packets(st, resp, acc)
+    except (AttributeError, TypeError, ValueError, KeyError, IndexError, RecursionError, OverflowError) as exc:
+        raise AIError("неверная структура ответа сервера модели", "format", retry=True) from exc
+
+
+def _read_packets(st, resp, acc):
     prov = st.get("ai_provider")
     ctype = (resp.headers.get("content-type") or "").lower()
 
     def got(text):
+        if not isinstance(text, str):
+            raise AIError("ожидался текст ответа модели", "format", retry=True)
         if text:
             if acc["first"] is None:
                 acc["first"] = time.time()
@@ -684,12 +694,12 @@ def _lines(resp):
     buf = ""
     for chunk in resp.iter_text():
         buf += chunk
-        if "\n" not in buf and "\r" not in buf:
-            if len(buf) > MAX_LINE:
-                raise AIError(f"сервер модели прислал строку длиннее {MAX_LINE // 2 ** 20} МБ — это не потоковый ответ "
-                              "модели; проверьте «Адрес API» и «Провайдер»", "format")
+        if "\n" not in buf and "\r" not in buf and len(buf) <= MAX_LINE:
             continue
         parts = buf.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if any(len(line) > MAX_LINE for line in parts):
+            raise AIError(f"сервер модели прислал строку длиннее {MAX_LINE // 2 ** 20} МБ — это не потоковый ответ "
+                          "модели; проверьте «Адрес API» и «Провайдер»", "format")
         buf = parts.pop()
         yield from parts
     if buf:
@@ -823,9 +833,11 @@ def mock_answer(user):
 
 
 # ------------------------------------------------------------------ разбор ответа
-def _close_truncated(s):
-    """Обрезанный JSON → текст до последнего целого замечания + закрывающие скобки."""
+def _repair(s):
+    """Убираем лишние запятые вне строк, запоминаем конец последнего полного объекта массива."""
     depth, ins, esc, last_obj = 0, False, False, -1
+    array = s.startswith("[")
+    pieces, start = [], 0
     for i, ch in enumerate(s):
         if ins:
             if esc:
@@ -841,11 +853,19 @@ def _close_truncated(s):
             depth += 1
         elif ch in "}]":
             depth -= 1
-            if ch == "}" and depth == 2:
-                last_obj = i                          # закрылось замечание внутри «findings»: {"findings": [ {...}
+            if ch == "}" and depth == (1 if array else 2):
+                last_obj = i - len(pieces)  # каждая удаленная запятая сдвинула позицию на один символ
+        elif ch == ",":
+            j = i + 1
+            while j < len(s) and s[j].isspace():
+                j += 1
+            if j < len(s) and s[j] in "}]":
+                pieces.append(s[start:i])
+                start = i + 1
+    fixed = "".join([*pieces, s[start:]])
     if last_obj < 0:
-        return None
-    return s[:last_obj + 1] + "]}"
+        return fixed, None
+    return fixed, fixed[:last_obj + 1] + ("]" if array else "]}")
 
 
 def parse_json(text):
@@ -861,8 +881,19 @@ def parse_json(text):
     if a < 0:
         return [], "в ответе нет JSON"
     body = t[a:]
-    for cand in (body[:body.rfind("}") + 1] if "}" in body else body, body):
-        for fix in (cand, re.sub(r",\s*([}\]])", r"\1", cand)):
+    end = "]" if body.startswith("[") else "}"
+    candidates = [body]
+    last = body.rfind(end)
+    if 0 <= last < len(body) - 1:
+        candidates.append(body[:last + 1])
+    closed = None
+    for cand in candidates:
+        for repair in (False, True):
+            if repair:
+                fix, partial = _repair(cand)
+                closed = closed or partial
+            else:
+                fix = cand
             try:
                 data = json.loads(fix)
             except (ValueError, RecursionError):        # RecursionError — тысячи вложенных скобок в ответе
@@ -874,11 +905,10 @@ def parse_json(text):
                 if not isinstance(items, list) or not all(isinstance(it, dict) for it in items):
                     return [], "поле «findings» должно содержать массив объектов"
                 return items, None
-    closed = _close_truncated(body)
     if closed:
         try:
-            data = json.loads(re.sub(r",\s*([}\]])", r"\1", closed))
-            items = data.get("findings")
+            data = json.loads(closed)
+            items = data if isinstance(data, list) else data.get("findings")
             if isinstance(items, list) and all(isinstance(it, dict) for it in items):
                 return items, "ответ обрезан — взяты целые замечания до места обрыва"
         except (ValueError, RecursionError, AttributeError, TypeError):
@@ -891,7 +921,10 @@ def parse(text):
     return parse_json(text)[0]
 
 
-def validate(items, idx, st, log, drops=None):
+_INVALID_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
+
+
+def validate(items, idx, st, log, drops=None, *, pages=None):
     out = []
     mode = st.get("ai_quote_check", "fix_page")
     drops = drops if drops is not None else []
@@ -899,21 +932,27 @@ def validate(items, idx, st, log, drops=None):
         if not isinstance(it, dict):
             drops.append("элемент ответа — не объект")
             continue
-        try:
-            f = {k: yo(str(it.get(k, "")).strip()) for k in ("clause", "type", "src", "bad", "fix", "good", "note")}
-            f["source_quote"] = str(it.get("src", "")).strip()
-            f["page"] = int(it.get("page"))
-        except Exception:  # noqa
-            drops.append(f"нет номера страницы: «{str(it.get('src', ''))[:50]}»")
+        keys = ("clause", "type", "src", "bad", "fix", "good", "note")
+        if any(v is not None and (not isinstance(v, str) or _INVALID_TEXT.search(v)) for v in map(it.get, keys)):
+            drops.append("вместо текста получено неверное значение")
             continue
+        f = {k: yo((it.get(k) or "").strip()) for k in keys}
+        f["source_quote"] = (it.get("src") or "").strip()
+        page = it.get("page")
+        if isinstance(page, str) and re.fullmatch(r"[0-9]{1,10}", page.strip()):
+            page = int(page)
+        if type(page) is not int or page <= 0:
+            drops.append(f"нет номера страницы: «{f['src'][:50]}»")
+            continue
+        f["page"] = page
         if not f["src"]:
             drops.append("пустая цитата")
             continue
         if f["type"] not in TYPES:
             drops.append(f"неизвестный тип «{f['type'][:30]}»: «{f['src'][:50]}»")
             continue
-        if not idx.has(f["page"], f["src"]):
-            others = idx.find_pages(f["src"])
+        if (pages is not None and page not in pages) or not idx.has(page, f["src"]):
+            others = idx.find_pages(f["src"]) if pages is None else [p for p in pages if idx.has(p, f["src"])]
             if mode == "fix_page" and others:
                 f["page"] = min(others, key=lambda p: abs(p - f["page"]))
             elif mode == "flag":
@@ -926,18 +965,17 @@ def validate(items, idx, st, log, drops=None):
             else:
                 drops.append(f"цитата не найдена в PDF: «{f['src'][:60]}»")
                 continue
+        if not f["fix"] or f["fix"] in {"—", "-"} or norm(f["fix"]) == norm(f["src"]):
+            f["type"] = AUTHOR
         if f["type"] == AUTHOR:
             f["fix"], f["good"] = "—", "—"
-            if f["bad"] not in f["src"]:
+            if not f["bad"] or f["bad"] not in f["src"]:
                 f["bad"] = "—"
         else:
-            if not f["fix"] or f["fix"] in {"—", "-"} or norm(f["fix"]) == norm(f["src"]):
-                f["type"], f["fix"], f["good"] = AUTHOR, "—", "—"
-            else:
-                if f["bad"] not in f["src"]:
-                    f["bad"] = f["src"]
-                if f["good"] not in f["fix"]:
-                    f["good"] = f["fix"]
+            if not f["bad"] or f["bad"] not in f["src"]:
+                f["bad"] = f["src"]
+            if not f["good"] or f["good"] not in f["fix"]:
+                f["good"] = f["fix"]
         f["note"] = f["note"] or "Замечание языковой модели."
         f["clause"] = f["clause"] or "текст"
         f["rule"] = "ai"
@@ -1098,6 +1136,10 @@ def _chunk(r, system, pages, idx, label, depth=0):
             r.ctx["slow_warned"] = True
             log(f"ИИ ⚠ модель начала отвечать через {s_(res['first'])} с при «Тайм-ауте ожидания ответа» {int(first_to)} с "
                 "— запас мал, следующие части могут не уложиться. Увеличьте тайм-аут")
+        if res.get("finish") in ("content_filter", "refusal"):
+            with r.lock:
+                r.report["failed"].append({"pages": rng, "reason": KIND_NAMES["refused"], "kind": "refused"})
+            return []
         limited = res.get("finish") in ("length", "max_tokens")
         if limited:
             log(f"ИИ ⚠ {label} ({rng}): ответ обрезан лимитом «Максимум токенов ответа» "
@@ -1115,13 +1157,13 @@ def _chunk(r, system, pages, idx, label, depth=0):
                 log(f"ИИ ↻ {label} ({rng}): повтор — модель должна вернуть только JSON")
                 continue
             with r.lock:
-                r.report["failed"].append({"pages": rng, "reason": f"ответ модели не в формате JSON ({perr})",
-                                           "kind": "format"})
+                reason = "ответ обрезан лимитом токенов" if limited else f"ответ модели не в формате JSON ({perr})"
+                r.report["failed"].append({"pages": rng, "reason": reason, "kind": "maxtokens" if limited else "format"})
             return []
         if perr:
             log(f"ИИ ⚠ {label} ({rng}): {perr}")
         drops = []
-        out = validate(items, idx, st, log, drops)
+        out = validate(items, idx, st, log, drops, pages=[p["pdf_page"] for p in pages])
         with r.lock:
             r.report["dropped"] += len(drops)
             r.report["accepted"] += len(out)
@@ -1214,7 +1256,7 @@ def run(dump, idx, st, extra, log, progress=None, status=None, should_stop=None,
     n = max(1, int(st.get("ai_pages_per_request") or 6))
     chunks = []
     # Иначе пустой скан внутри запроса «стр. 1–3» исчезнет из текста, но будет учтен как проверенный.
-    for readable, group in groupby(pages, key=lambda pg: bool(page_text(pg).strip())):
+    for readable, group in groupby(pages, key=has_text):
         span = list(group)
         if readable:
             chunks.extend(span[i:i + n] for i in range(0, len(span), n))

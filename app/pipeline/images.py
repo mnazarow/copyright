@@ -14,11 +14,14 @@ MIN_SIDE = 40          # пт: меньше — пиктограмма
 MAX_SHARE = 0.8        # доля площади страницы: больше — фон
 
 
-def _dhash(dl, rect):
+def _dhash(dl, rect, page):
     """64-битный разностный хеш области страницы или None для однотонной области (заливка, пустая рамка).
     dl — список отображения страницы (DisplayList): строится один раз на страницу."""
     scale = 72.0 / max(rect.width, rect.height)        # область → примерно 72 пикселя по большей стороне
-    pix = dl.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=rect, colorspace=pymupdf.csGRAY, alpha=False)
+    # Координаты картинки извлечены до поворота, список отображения уже повернут.
+    clip = rect * page.rotation_matrix
+    matrix = page.derotation_matrix * pymupdf.Matrix(scale, scale)
+    pix = dl.get_pixmap(matrix=matrix, clip=clip, colorspace=pymupdf.csGRAY, alpha=False)
     if not pix.samples or max(pix.samples) - min(pix.samples) < 12:
         return None
     small = pymupdf.Pixmap(pix, 9, 8, None)
@@ -69,13 +72,14 @@ def check(pdf_path, st, articles=None):
         return None
     thr = int(st.get("images_hash_distance") if st.get("images_hash_distance") is not None else 4)
     max_rep = int(st.get("images_max_repeats") or 3)
-    from .products import norm as _anorm
-    known_articles = {_anorm(a) for a in (articles or [])}
+    from .products import TOKEN, norm
+    known_articles = {norm(a) for a in (articles or [])}
     memo = {}
     occ = []
     with pymupdf.open(pdf_path) as doc:
         for pno, page in enumerate(doc, 1):
-            area = page.rect.width * page.rect.height
+            bounds = page.rect * page.derotation_matrix
+            area = bounds.width * bounds.height
             lines = dl = None
             try:
                 infos = page.get_image_info()               # положение картинок (без xref: тот не нужен и дорог)
@@ -84,12 +88,12 @@ def check(pdf_path, st, articles=None):
             for info in infos:
                 xref = info.get("xref") or 0
                 for r in [pymupdf.Rect(info["bbox"])]:
-                    r = r & page.rect
+                    r = r & bounds
                     if r.is_empty or r.width < MIN_SIDE or r.height < MIN_SIDE or r.width * r.height > area * MAX_SHARE:
                         continue
                     try:
                         dl = dl or page.get_displaylist()
-                        h = _dhash(dl, r)
+                        h = _dhash(dl, r, page)
                     except Exception:  # noqa
                         continue
                     if h is None:
@@ -119,13 +123,13 @@ def check(pdf_path, st, articles=None):
                 used.add(j)
         if len(g) > 1:
             groups.append(g)
-    from .products import TOKEN, norm
-    known = {norm(a) for a in (articles or [])}
 
     def models(label):
         """Обозначения изделий в подписи (SPL-1010, EVR 32, БТП-200); со справочником — только его артикулы."""
-        toks = {norm(m.group(0)) for m in TOKEN.finditer(label or "") if any(c.isupper() for c in m.group(0))}
-        return {t for t in toks if t in known} if known else toks
+        toks = (m.group(0) for m in TOKEN.finditer(label or ""))
+        if known_articles:
+            return known_articles.intersection(norm(t) for t in toks)
+        return {norm(t) for t in toks if any(c.isupper() for c in t)}
 
     dups = []
     for g in groups:

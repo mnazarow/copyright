@@ -81,7 +81,7 @@ def _simple(r):
     return bool(kids) and all(k.tag in SIMPLE_CHILDREN for k in kids) and len(r.findall(W_T)) == 1
 
 
-def _text(r):
+def _text(r, line_break=" "):
     """Видимый текст фрагмента; табуляции и переносы — как пробел (для поиска), содержимое надписей не берется."""
     if r.tag == FIELD:
         return "".join(t.text or "" for t in r.iter(W_T))
@@ -92,7 +92,9 @@ def _text(r):
     for k in r:
         if k.tag == W_T:
             out.append(k.text or "")
-        elif k.tag in (qn("w:tab"), qn("w:br"), qn("w:cr")):
+        elif k.tag in (qn("w:br"), qn("w:cr")):
+            out.append(line_break)
+        elif k.tag == qn("w:tab"):
             out.append(" ")
         elif k.tag == qn("w:noBreakHyphen"):
             out.append("-")
@@ -214,17 +216,35 @@ def _list_text(text):
     return " ".join(text.translate(_INVISIBLE).split())
 
 
+def _numbered(p):
+    """У автоматического списка Word маркер задан в абзаце или унаследован от стиля."""
+    el = p._p
+    style = None
+    seen = set()
+    while el is not None and el not in seen:
+        seen.add(el)
+        num = el.find(qn("w:pPr") + "/" + qn("w:numPr") + "/" + qn("w:numId"))
+        if num is not None:
+            return num.get(qn("w:val")) not in (None, "0")
+        style = p.style if style is None else style.base_style
+        el = style.element if style is not None else None
+    return False
+
+
 def _signs(texts):
     """Сохраняем позиции точек исходника. PDF может склеить пробелы и удалить мягкий перенос."""
     for p, text in texts:
         if "." not in text and ";" not in text:
             continue
+        if p._p.find(".//" + qn("w:br")) is not None or p._p.find(".//" + qn("w:cr")) is not None:
+            text = "".join(_text(r, "\n") for r in _runs(p))
         variants = [text]
         if "\u202f" in text:
             variants.append(text.replace("\u202f", ""))
         positions = [m.start() for m in re.finditer("[.;]", text)]
         for variant in variants:
-            normalized = _list_text(variant)
+            # Различаем начало нумерованного пункта и ссылку «См. раздел 1. ...».
+            normalized = _list_text(re.sub(r"\n(?=\s*(?:\d{1,3}|[А-Яа-яЁё])[.)]\s)", " | ", variant))
             for pos, m in zip(positions, re.finditer("[.;]", normalized)):
                 yield p, pos, normalized, m.start()
 
@@ -240,19 +260,24 @@ def _point_target(signs, quote, marker):
             continue
         prefix = text[:end - len(stem)]
         before = prefix.rstrip()
-        explicit = marker and (before == marker or before.endswith(" " + marker))
+        explicit = marker and (before == marker or before.endswith((" " if len(marker) == 1 else "| ") + marker))
         if not explicit and prefix and not prefix.endswith(" "):
             continue  # цитата оказалась концом другого слова
         if truncated and marker and before.startswith(marker + " "):
             explicit = True
+        if not explicit and marker and (not before or truncated) and _numbered(p):
+            explicit = True
         if text[end] == ";":
+            if explicit:
+                # Совпадающая точка может завершать последний пункт того же списка.
+                return None
             completed = True
             continue
         target = marked if explicit else plain
         target[p._p, pos] = p, pos
-    # Остальная часть уже исправленного пункта также могла измениться (например, «20л» → «20 л»).
-    # Для автоматической нумерации маркера в тексте документа может вообще не быть.
-    if not marked and (completed or (marker and any(marker in text for _, _, text, _ in signs))):
+    # Если в PDF есть маркер, в Word ищем его или нумерацию. Одна совпавшая фраза
+    # из обычного абзаца не подтверждает адрес даже после ручной правки пункта.
+    if not marked and (marker or completed):
         return None
     choices = marked or plain
     if choices:

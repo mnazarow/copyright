@@ -1,5 +1,4 @@
 """Документы Word / LibreOffice → PDF через LibreOffice (soffice --headless)."""
-import glob
 import hashlib
 import os
 import shutil
@@ -7,6 +6,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+from pathlib import Path
 
 OFFICE_EXT = (".docx", ".doc", ".odt", ".rtf")
 SIGNATURES = {".docx": b"PK\x03\x04", ".odt": b"PK\x03\x04", ".doc": b"\xd0\xcf\x11\xe0", ".rtf": b"{\\rtf"}
@@ -146,12 +146,30 @@ def convert(src, dst, fmt, timeout=240):
         return _convert(exe, src, dst, fmt, timeout)
 
 
+def _check_output(path, fmt):
+    """Нулевой код выхода LibreOffice не гарантирует, что создан полный документ."""
+    try:
+        if fmt == "pdf":
+            import pymupdf
+            with pymupdf.open(path) as pdf:
+                if not pdf.is_pdf or not pdf.page_count or pdf.needs_pass or pdf.is_repaired:
+                    raise ValueError
+        elif fmt == "docx":
+            from docx import Document
+            Document(path)
+    except MemoryError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"LibreOffice создал поврежденный файл {fmt.upper()}") from exc
+
+
 def _convert(exe, src, dst, fmt, timeout):
     tmp = tempfile.mkdtemp(prefix="korrektor-office-")
     try:
         env = dict(os.environ, HOME=tmp)
         own_group = not _in_job_process()
-        p = subprocess.Popen([exe, "--headless", "--norestore", f"-env:UserInstallation=file://{tmp}/profile",
+        profile = (Path(tmp).resolve() / "profile").as_uri()
+        p = subprocess.Popen([exe, "--headless", "--norestore", f"-env:UserInstallation={profile}",
                               "--convert-to", fmt, "--outdir", tmp, src], stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, env=env, start_new_session=own_group)
         item = (p, own_group)
@@ -171,9 +189,10 @@ def _convert(exe, src, dst, fmt, timeout):
                 os.killpg(p.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
-        out = glob.glob(os.path.join(tmp, "*." + fmt))
-        if p.returncode or not out:
+        out = list(Path(tmp).glob("*." + fmt))
+        if p.returncode or len(out) != 1 or not out[0].is_file() or out[0].is_symlink():
             raise RuntimeError(f"LibreOffice не смог преобразовать документ в {fmt.upper()}: " + (err_s or out_s or "")[-300:])
+        _check_output(out[0], fmt)
         shutil.move(out[0], dst)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -63,12 +63,13 @@ def hunspell(idx, st, log=print):
         return []
     bad = {}
     for line in r.stdout.splitlines():
-        if line.startswith("&"):
+        if line.startswith("& "):
             head, _, sug = line.partition(":")
-            w = head.split()[1]
+            parts = head.split()
+            if len(parts) < 2:
+                continue
+            w = parts[1]
             bad[w] = [s.strip() for s in sug.split(",") if s.strip()][:4]
-        elif line.startswith("#"):
-            bad[line.split()[1]] = []
     maxf = int(st.get("hunspell_max_freq", 2) or 0)
     H = []
     for w, sug in bad.items():
@@ -90,6 +91,36 @@ def hunspell(idx, st, log=print):
                              "Если это термин или марка, его можно добавить в белый список.",
                              group=("spell", w, page), start=start, row=ln))
     return H
+
+
+def _lt_positions(text):
+    """Позиции Java в единицах UTF-16. Внутри суррогатной пары границы символа нет."""
+    if not re.search(r"[\U00010000-\U0010ffff]", text):
+        return None
+    units, positions = 0, {0: 0}
+    for i, char in enumerate(text, 1):
+        units += 2 if ord(char) > 0xffff else 1
+        positions[units] = i
+    return positions
+
+
+def _lt_match(match, text, positions):
+    if not isinstance(match, dict):
+        return None
+    start, size = match.get("offset"), match.get("length")
+    if type(start) is not int or type(size) is not int or start < 0 or size <= 0:
+        return None
+    end = start + size
+    if positions:
+        start, end = positions.get(start), positions.get(end)
+    if start is None or end is None or end > len(text):
+        return None
+    rule, replacements = match.get("rule", {}), match.get("replacements", [])
+    if (not isinstance(rule, dict) or not isinstance(rule.get("category", {}), dict)
+            or not isinstance(replacements, list) or not all(
+                isinstance(r, dict) and isinstance(r.get("value"), str) for r in replacements[:3])):
+        return None
+    return start, text[start:end], [x["value"] for x in replacements[:3]], rule
 
 
 def languagetool(idx, st, log=print, should_stop=None):
@@ -117,29 +148,33 @@ def languagetool(idx, st, log=print, should_stop=None):
                 text = ln["text"].strip()
                 if len(text) < 25 or not re.search(r"[а-яё]{3,}", text):
                     continue
+                if should_stop and should_stop():
+                    raise Cancelled()
                 try:
                     r = client.post(url, data={"text": text, "language": "ru-RU", "disabledRules": disabled,
                                                "level": level})
                     r.raise_for_status()
                     matches = r.json().get("matches", [])
+                    if not isinstance(matches, list):
+                        raise TypeError("поле matches должно быть списком")
                 except Exception as e:  # noqa
                     log(f"⚠ LanguageTool недоступен ({e.__class__.__name__}: {str(e)[:200]}); грамматическая проверка "
                         f"остановлена на стр. {page} — остальные проверки продолжаются")
                     return H
+                positions = _lt_positions(text) if matches else None
                 for m in matches:
-                    bad = text[m["offset"]:m["offset"] + m["length"]]
-                    rep = [x["value"] for x in m.get("replacements", [])][:3]
-                    rid = m.get("rule", {}).get("id", "")
-                    cat = m.get("rule", {}).get("category", {}).get("id", "")
+                    parsed = _lt_match(m, text, positions)
+                    if parsed is None:
+                        log(f"LanguageTool: пропущено некорректное замечание на стр. {page}")
+                        continue
+                    start, bad, rep, rule = parsed
+                    rid = rule.get("id", "")
+                    cat = str(rule.get("category", {}).get("id", ""))
                     if not bad.strip() or rid == "MORFOLOGIK_RULE_RU_RU":
                         continue                      # орфографию делает Hunspell
                     type_ = {"PUNCTUATION": "Пунктуация", "GRAMMAR": "Грамматика", "STYLE": "Стилистика",
                              "TYPOGRAPHY": "Типографика", "CASING": "Орфография"}.get(cat, "Грамматика")
                     note = f"{m.get('message', '')} (LanguageTool, правило {rid})."
-                    if rep:
-                        H.append(hit("lt", page, text, bad, rep[0], type_, note, group=("lt", page, text, bad),
-                                     start=m["offset"], row=ln))
-                    else:
-                        H.append(hit("lt", page, text, bad, None, AUTHOR, note, group=("lt", page, text, bad),
-                                     start=m["offset"], row=ln))
+                    H.append(hit("lt", page, text, bad, rep[0] if rep else None, type_ if rep else AUTHOR,
+                                 note, group=("lt", page, text, bad), start=start, row=ln))
     return H

@@ -5,10 +5,9 @@ from collections import Counter
 from .autofix import hit
 from .common import norm
 from .numbers import UNIT
+from .scripts.scan import LIST_MARK as _MARK
 from .scripts.scan import PAGE_LABEL
 
-# В PDF маркер бывает отдельным текстовым фрагментом, в том числе из символьного шрифта.
-_MARK = re.compile(r"^\s*(?:([•‣∙·▪▫■□●◦◆►⁃\uf0a7\uf0b7])|([-–—])(?=\s|$)|(\d{1,3}|[А-ЯЁа-яё])[.)](?=\s|$))\s*")
 _SECTION = re.compile(r"^\d{1,3}\.\s+(?:Раздел|Глава|Правила|Общие положения|Общие сведения|Содержание|"
                       r"Назначение|Технические характеристики|Требования безопасности|Порядок|Приложение)\b", re.IGNORECASE)
 # На сканах квадратный маркер часто превращается в точку, кавычку или плюс.
@@ -46,9 +45,23 @@ def _tabbed_ending(left, right):
             and bool(re.fullmatch(r"[а-яё][а-яё-]*\.", right["text"].strip())))
 
 
+def _line_order(lines):
+    """Маркеры могут быть отрисованы одним слоем до или после всего текста."""
+    if not all("x" in r for r in lines):
+        yield from lines
+        return
+    band = []
+    for row in sorted(lines, key=lambda r: r["y"]):
+        if band and row["y"] - band[0]["y"] >= .55 * max(band[0]["height"], row["height"], 1):
+            yield from sorted(band, key=lambda r: r["x"])
+            band = []
+        band.append(row)
+    yield from sorted(band, key=lambda r: r["x"])
+
+
 def _rows(lines, ocr):
     out = []
-    for ln in lines:
+    for ln in _line_order(lines):
         t = ln["text"].strip()
         if not t:
             continue

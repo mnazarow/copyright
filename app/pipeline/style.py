@@ -73,13 +73,15 @@ def check(pdf_path, st):
         it = issues.setdefault((kind, key), {"kind": kind, "key": key, "title": title, "detail": detail,
                                              "pages": set(), "chars": 0, "sample": ""})
         it["pages"].add(pno)
-        it["chars"] += len(text)
+        it["chars"] += len(text.strip())
         if not it["sample"]:
             it["sample"] = text.strip()[:60]
 
     with pymupdf.open(pdf_path) as doc:
         for pno, page in enumerate(doc, 1):
-            W, H = page.rect.width, page.rect.height
+            # Рамки текста заданы до поворота страницы, page.rect учитывает его.
+            bounds = page.rect * page.derotation_matrix
+            W, H = bounds.width, bounds.height
             for b in page.get_text("dict", flags=0)["blocks"]:
                 for ln in b.get("lines", []):
                     for sp in ln.get("spans", []):
@@ -95,10 +97,12 @@ def check(pdf_path, st):
                         if allowed_f and not any(fam == a or fam.startswith(a) for a in allowed_f):
                             hit("font", fam, pno, text, f"Шрифт вне стандарта: {sp['font'].split('+', 1)[-1]}",
                                 "Разрешены: " + (st.get("style_fonts") or "").strip())
-                        if min_size and sp["size"] < min_size - 0.05:
+                        # Например, 10,3 пт извлекается из PDF как 10.300000190734863.
+                        actual_size = round(sp["size"], 5)
+                        if min_size and actual_size < min_size - 0.05:
                             hit("min_size", size, pno, text, f"Кегль {_g(size)} пт меньше минимального {_g(min_size)} пт",
                                 "Мелкий текст плохо читается в печати")
-                        elif sizes and not any(abs(sp["size"] - s) <= 0.3 for s in sizes):
+                        elif sizes and not any(s - 0.3 <= actual_size <= s + 0.3 for s in sizes):
                             hit("size", size, pno, text, f"Кегль {_g(size)} пт вне шкалы стандарта",
                                 "Разрешенные кегли: " + "; ".join(_g(s) for s in sizes))
                         if allowed_c:

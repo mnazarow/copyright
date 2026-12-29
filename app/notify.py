@@ -284,9 +284,9 @@ def digest_loop():
             due = now.weekday() > day or (now.weekday() == day and now.hour >= hour)   # пропущенный день — догоняем
             if st.get("digest_enabled") and due and last != week and done != week and time.time() >= retry_at:
                 retry_at = time.time() + 3600
-                send_digest(st)
-                done = week
-                _write_mark(mark, week)
+                if "ok" in send_digest(st).values():
+                    done = week
+                    _write_mark(mark, week)
         except Exception:  # noqa
             core.log.exception("еженедельная сводка")
         time.sleep(600)
@@ -329,13 +329,30 @@ def _correctors_of(dept):
             and (u.get("department") or "").strip().lower() == d and users.EMAIL_RE.match(u.get("email") or "")]
 
 
-def send_reminders(st, force=False, only=None):
-    """→ сводка: сколько документов, писем, итог по каналам. only — номер одного задания (кнопка «Напомнить»)."""
+def reminder_dates():
+    """Некорректная запись не должна останавливать рассылку для остальных документов."""
     try:
         with open(REMIND_FILE, encoding="utf-8") as stream:
             sent = json.load(stream)
     except (OSError, ValueError):
-        sent = {}
+        return {}
+    if not isinstance(sent, dict):
+        return {}
+    today = dt.date.today()
+    dates = {}
+    for key, value in sent.items():
+        try:
+            day = dt.date.fromisoformat(value)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= (today - day).days <= 400:
+            dates[key] = day.isoformat()
+    return dates
+
+
+def send_reminders(st, force=False, only=None):
+    """→ сводка: сколько документов, писем, итог по каналам. only — номер одного задания (кнопка «Напомнить»)."""
+    sent = reminder_dates()
     today = dt.date.today()
     every = int(st.get("remind_days") or 3)
     items = [p for p in pending_reviews(st, only=only) if force or not sent.get(str(p["job"]))
@@ -345,10 +362,14 @@ def send_reminders(st, force=False, only=None):
     # кому что: автору — его документы; корректорам отдела — документы отдела; без корректоров — общим получателям
     boxes = {}
     for p in items:
-        for addr in filter(None, [owner_email(p["owner"])] + (_correctors_of(p["department"]) or recipients(st))):
+        addresses = [owner_email(p["owner"])] + (_correctors_of(p["department"]) or recipients(st))
+        for addr in dict.fromkeys(addr.lower() for addr in addresses if addr):
             boxes.setdefault(addr, []).append(p)
     letters, errors = 0, []
+    delivered = set()
     if st.get("email_enabled"):
+        if not boxes:
+            errors.append("нет получателей")
         for addr, lst in boxes.items():
             text = ("Есть замечания без отметки ✓ или ✕:\n" + "\n".join(
                 f"• {p['name']} — {p['pending']} {plural(p['pending'], 'замечание', 'замечания', 'замечаний')}, "
@@ -360,14 +381,22 @@ def send_reminders(st, force=False, only=None):
                 r = f"ошибка: {e}"
             if r == "ok":
                 letters += 1
+                delivered.update(p["job"] for p in lst)
             else:
                 errors.append(f"{addr}: {r}")
     res = {"почта": "ok" if not errors else "; ".join(errors[:3])} if st.get("email_enabled") else {}
-    summary = ("Неразобранные замечания:\n" + "\n".join(
-        f"• {p['name']} — {p['pending']} шт., {p['days']} дн. ({p['author'] or p['owner'] or '—'})" for p in items[:30]))
+    listed = []
     if st.get("telegram_enabled"):
+        summary = "Неразобранные замечания:"
+        for p in items[:30]:
+            line = html.escape(f"\n• {p['name'][:250]} — {p['pending']} шт., {p['days']} дн. "
+                               f"({(p['author'] or p['owner'] or '—')[:120]})")
+            if len(summary) + len(line) > 4000:
+                break
+            summary += line
+            listed.append(p["job"])
         try:
-            res["Telegram"] = send_telegram(st, html.escape(summary))
+            res["Telegram"] = send_telegram(st, summary)
         except Exception as e:  # noqa
             res["Telegram"] = f"ошибка: {e}"
     if st.get("webhook_url"):
@@ -375,11 +404,17 @@ def send_reminders(st, force=False, only=None):
             res["вебхук"] = send_webhook(st, {"event": "remind", "items": items})
         except Exception as e:  # noqa
             res["вебхук"] = f"ошибка: {e}"
-    if not (letters or any(v == "ok" for v in res.values())):
+    if res.get("вебхук") == "ok":
+        delivered.update(p["job"] for p in items)
+    if res.get("Telegram") == "ok":
+        delivered.update(listed)
+    if not delivered:
         return {"docs": len(items), "letters": 0, "result": res or {"каналы": "ни один не включен"}}   # повторим позже
-    for p in items:
-        sent[str(p["job"])] = today.isoformat()
-    core.write_json_atomic(REMIND_FILE, {k: v for k, v in sent.items() if v >= (today - dt.timedelta(days=400)).isoformat()})
+    if len(delivered) < len(items):
+        res["без доставки"] = str(len(items) - len(delivered))
+    for jid in delivered:
+        sent[str(jid)] = today.isoformat()
+    core.write_json_atomic(REMIND_FILE, sent)
     return {"docs": len(items), "letters": letters, "result": res}
 
 
@@ -394,9 +429,10 @@ def remind_loop():
             if st.get("remind_enabled") and now.hour >= int(st.get("remind_hour", 10) or 0) \
                     and _read_mark(mark) != today and tries.get(today, 0) < 3:
                 tries = {today: tries.get(today, 0) + 1}
-                send_reminders(st)
-                tries[today] = 3                     # отправлено — сегодня больше не повторять
-                _write_mark(mark, today)
+                result = send_reminders(st)
+                if not result["docs"] or ("без доставки" not in result["result"] and "ok" in result["result"].values()):
+                    tries[today] = 3
+                    _write_mark(mark, today)
         except Exception:  # noqa
             core.log.exception("напоминания")
         time.sleep(600)

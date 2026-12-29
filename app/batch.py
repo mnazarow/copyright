@@ -1,6 +1,7 @@
 """Пакет документов: сравнение версий (п. 3.8) и сверка реквизитов между документами (п. 5.15)."""
 import difflib
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -10,7 +11,7 @@ from .pipeline.autofix import nearest_address
 from .pipeline.common import AUTHOR, norm, yo
 
 PHONE = re.compile(r"\+7[\s(]*\d{3}[\s)]*\d{3}[\s-]?\d{2}[\s-]?\d{2}|\+998[\d\s]{9,13}")
-MAIL = re.compile(r"[\w.]+@[\w.-]+\.\w+")
+MAIL = re.compile(r"[\w.+%-]+@[\w.-]+\.\w+")
 ADDR = re.compile(r"(ул\.|пр-т|пр-кт|проспект|пер\.|ш\.|наб\.|мкр|вл\.|д\.\s*\d)")
 
 
@@ -19,11 +20,28 @@ def load_dump(jid):
     if not os.path.exists(p):
         return None
     with open(p, encoding="utf-8") as fh:
-        return json.load(fh)
+        dump = json.load(fh)
+    if (not isinstance(dump, dict) or not isinstance(dump.get("lines"), list)
+            or dump.get("pages_count", len(dump["lines"])) != len(dump["lines"])):
+        raise ValueError(f"Неполный список страниц в dump.json задания {jid}")
+    for number, page in enumerate(dump["lines"], 1):
+        if (not isinstance(page, dict) or page.get("pdf_page") != number
+                or not isinstance(page.get("lines"), list)
+                or any(not isinstance(row, dict) or not isinstance(row.get("text"), str) for row in page["lines"])
+                or any(not isinstance(page.get(k, []), list) or not all(isinstance(s, str) for s in page.get(k, []))
+                       for k in ("head", "foot"))):
+            raise ValueError(f"Повреждена страница {number} в dump.json задания {jid}")
+    return dump
 
 
 def _page_hash(p):
-    return hashlib.sha1(" ".join(ln["text"] for ln in p["lines"]).encode("utf-8", "surrogatepass")).digest()
+    text = " ".join(ln["text"] for ln in p["lines"])
+    # Одинаковое отсутствие текста у двух фотографий или сканов не доказывает сходство.
+    return hashlib.sha1(text.encode("utf-8", "surrogatepass")).digest() if text.strip() else None
+
+
+def _page_text(p):
+    return [ln["text"] for ln in p["lines"]] + p.get("head", []) + p.get("foot", [])
 
 
 def analyze(jobs, st):
@@ -46,7 +64,7 @@ def analyze(jobs, st):
     res = {"groups": [], "requisites": []}
     # версии
     if compare:
-        thr = int(st.get("batch_similarity") or 50) / 100
+        threshold = int(st.get("batch_similarity") or 50)
         texts = {k: h for k, (j, h) in docs.items()}
         used = set()
         for a in docs:
@@ -54,8 +72,10 @@ def analyze(jobs, st):
                 continue
             g = [a]
             for b in docs:
-                if b != a and b not in used and len(texts[a]) == len(texts[b]) and \
-                        sum(x == y for x, y in zip(texts[a], texts[b])) >= thr * len(texts[a]):
+                if b == a or b in used or not texts[a] or len(texts[a]) != len(texts[b]):
+                    continue
+                equal = sum(x is not None and x == y for x, y in zip(texts[a], texts[b]))
+                if 100 * equal >= threshold * len(texts[a]):
                     g.append(b)
             if len(g) > 1:
                 used |= set(g)
@@ -64,12 +84,12 @@ def analyze(jobs, st):
                 for b in g[1:]:
                     pages = []
                     for pa, pb in zip(base, (load_dump(b) or {}).get("lines") or []):
-                        la = [ln["text"] for ln in pa["lines"]] + pa["head"] + pa["foot"]
-                        lb = [ln["text"] for ln in pb["lines"]] + pb["head"] + pb["foot"]
+                        la, lb = _page_text(pa), _page_text(pb)
                         if la != lb:
-                            d = [x for x in difflib.unified_diff(la, lb, lineterm="", n=0)
-                                 if not x.startswith(("@@", "---", "+++"))]
-                            pages.append({"page": pa["pdf_page"], "diff": d[:40]})
+                            # Только первые две строки — заголовки. "--" и "++" бывают в самом документе.
+                            changes = difflib.unified_diff(la, lb, lineterm="", n=0)
+                            diff = (s for s in itertools.islice(changes, 2, None) if not s.startswith("@@"))
+                            pages.append({"page": pa["pdf_page"], "diff": list(itertools.islice(diff, 40))})
                     diffs.append({"job": b, "name": docs[b][0]["name"], "pages": pages})
                 res["groups"].append({"base": a, "base_name": docs[a][0]["name"], "others": diffs})
     # реквизиты
@@ -78,12 +98,15 @@ def analyze(jobs, st):
             if len(per) < 2:
                 continue
             for k, addrs in per.items():
-                others = {norm(a).lower(): (kk, a) for kk, aa in per.items() if kk != k for a in aa}
+                others = {norm(a).lower(): a for kk, aa in per.items() if kk != k for a in aa}
                 for a, pg in addrs.items():
                     if norm(a).lower() not in others:
-                        alt = sorted({o[1] for o in others.values()},
+                        alt = sorted(others.values(),
                                      key=lambda x: -difflib.SequenceMatcher(None, x.lower(), a.lower()).ratio())
-                        where = sorted({docs[o[0]][0]["name"] for o in others.values()})
+                        # Привязываем имена к ближайшему варианту, который цитируем в отчете.
+                        best = norm(alt[0]).lower()
+                        where = sorted({docs[kk][0]["name"] for kk, aa in per.items() if kk != k
+                                        and any(norm(address).lower() == best for address in aa)})
                         res["requisites"].append({"job": k, "name": docs[k][0]["name"], "page": pg, "key": key,
                                                   "address": a, "others": alt[:3], "docs": where[:6]})
     return res
@@ -94,7 +117,7 @@ def _collect_requisites(k, d, seen):
         lines = [ln["text"].strip() for ln in p["lines"]]
         for i, t in enumerate(lines):
             for m in list(PHONE.finditer(t)) + list(MAIL.finditer(t)):
-                key = re.sub(r"[\s()-]", "", m.group(0)).lower()
+                key = m.group(0).lower() if m.re is MAIL else re.sub(r"[\s()-]", "", m.group(0))
                 addr = nearest_address(lines, i) or ""
                 if addr:
                     seen.setdefault(key, {}).setdefault(k, {})[addr] = p["pdf_page"]
@@ -156,8 +179,10 @@ def maybe_finish(batch):
             job = core.get_job(jid)
             if not job or job["status"] != "done" or reports.locked(job):
                 continue
-            state = core.load_state(jid)
-            if not state:
+            try:
+                state = reports.load_checked(jid)
+            except reports.Conflict as exc:
+                core.log.warning("Сводка пакета %s, задание %s пропущено: %s", batch, jid, exc)
                 continue
             old_count = len(state["findings"])
             have = {norm(f["src"]) for f in state["findings"]}
@@ -185,7 +210,7 @@ def load(batch):
     try:
         with open(path, encoding="utf-8") as fh:
             res = json.load(fh)
-        if len(jobs) >= 2 and res.get("members") == _signature(jobs):
+        if len(jobs) >= 2 and isinstance(res, dict) and res.get("members") == _signature(jobs):
             return res
         invalidate(batch)
     except (OSError, ValueError):

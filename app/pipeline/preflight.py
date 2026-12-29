@@ -7,7 +7,7 @@ import pymupdf
 from . import edits
 from .common import safe_dpi, yo
 from .numbers import UNIT
-from .scripts.scan import PAGE_LABEL, large_image
+from .scripts.scan import LIST_MARK, PAGE_LABEL, large_image
 
 
 def preflight(pdf_path, st, dump):
@@ -35,7 +35,7 @@ def _body_text(lines, height, scan=False):
     parts = []
     for row in lines:
         text = row["text"].strip()
-        if PAGE_LABEL.fullmatch(text):
+        if PAGE_LABEL.fullmatch(text) or (scan and LIST_MARK.fullmatch(text)):
             continue
         if height and "y" in row:
             y = row["y"] + row.get("height", 0) / 2
@@ -68,9 +68,15 @@ def _new_lines(lines, original):
     result = []
     for row in lines:
         center = row["y"] + row["height"] / 2
-        if not any(r["y"] <= center <= r["y"] + r["height"] and
-                   row["x"] < r["right"] and row["right"] > r["x"] for r in native):
+        overlap = next((r for r in native if r["y"] <= center <= r["y"] + r["height"]
+                        and row["x"] < r["right"] and row["right"] > r["x"]), None)
+        if not overlap:
             result.append(row)
+        elif LIST_MARK.fullmatch(overlap["text"]) and row["right"] > overlap["right"] + row["height"]:
+            # В текстовом слое есть только маркер. OCR мог отдать его вместе с текстом пункта.
+            parts = row["text"].split(maxsplit=1)
+            if len(parts) == 2 and (parts[0] == overlap["text"].strip() or row.get("bullet")):
+                result.append(dict(row, text=parts[1], x=overlap["right"], bullet=False, first_box=None))
     return result
 
 
@@ -232,7 +238,7 @@ def _ocr_pages(doc, pages, dump, log):
                     for key, word in (("first_box", words[0]), ("last_box", words[-1])):
                         if len(word["text"].split()) == 1:
                             lines[-1][key] = [round(v, 1) for v in word["bbox"]]
-                    if (len(t) == 1 or t[1].isspace()) and t[0].isalpha():
+                    if (len(t) == 1 or t[1].isspace()) and (t[0].isalpha() or t[0] in "|¦"):
                         first = ln["spans"][0]
                         if len(first["text"].strip()) == 1 and _solid_marker(page, first):
                             lines[-1]["bullet"] = True

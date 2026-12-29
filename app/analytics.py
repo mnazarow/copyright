@@ -209,6 +209,15 @@ def job_stats(job):
     if job.get("status") != "done":
         return None
     d = core.job_dir(job["id"])
+    # Ревизия записывается в БД до замены state.json. Дождаться редактора,
+    # иначе массовое действие получит новую ревизию со старыми отметками.
+    if job.get("revision", 0) != job.get("report_revision", 0):
+        with core.state_lock(job["id"]):
+            return _job_stats(job, d)
+    return _job_stats(job, d)
+
+
+def _job_stats(job, d):
     mt = _mtime(os.path.join(d, "state.json"))
     if mt is None:
         return None
@@ -229,12 +238,13 @@ def job_stats(job):
 def _job_stats_disk(job, d, mt):
     sp = os.path.join(d, "state.json")
     cp = os.path.join(d, "stats.json")
+    version = [core.edit_generation(job), job.get("revision", 0)]
     st = None
     if os.path.exists(cp):
         try:
             with open(cp, encoding="utf-8") as fh:
                 st = json.load(fh)
-            if st.get("_v") != STATS_VERSION or st.get("_mtime") != mt:
+            if st.get("_v") != STATS_VERSION or st.get("_mtime") != mt or st.get("_version") != version:
                 st = None
         except Exception:  # noqa
             st = None
@@ -246,6 +256,7 @@ def _job_stats_disk(job, d, mt):
             return None
         st = _stats_from_state(state)
         st["_mtime"] = mt
+        st["_version"] = version
         try:
             core.write_json_atomic(cp, st)
         except OSError:

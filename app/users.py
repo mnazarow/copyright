@@ -203,8 +203,9 @@ def ldap_bind(login, password, st):
         core.log.warning("LDAP недоступен: %s", e)
         return False, "unavailable"
     try:                                               # соединение закрывается и при неверном пароле или ошибке
-        if st.get("ldap_url", "").startswith("ldap://") and st.get("ldap_starttls"):
-            conn.start_tls()
+        if st.get("ldap_url", "").startswith("ldap://") and st.get("ldap_starttls") and not conn.start_tls():
+            core.log.warning("LDAP недоступен: сервер не подтвердил StartTLS")
+            return False, "unavailable"
         if not conn.bind():
             return False, "bad"
         info = {}

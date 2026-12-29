@@ -50,6 +50,9 @@
   {% if state and state.warnings %}<div class="notice warn"><b>Часть проверок пропущена из-за ошибки:</b> {{ state.warnings|join('; ') }}.
     Остальные проверки выполнены; подробности — в журнале обработки.</div>{% endif %}
 
+  {% if job_problem %}
+  <div class="notice warn"><b>Не удалось открыть отчет.</b> {{ job_problem }}. Скачайте исходный файл и проверьте резервные копии перед повторным запуском.</div>
+  {% endif %}
   {% if state %}
   {% set v = state.verify %}
   {% set editable = can('review') and job.wf_state not in ('approved','signed') %}

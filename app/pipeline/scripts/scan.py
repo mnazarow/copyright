@@ -5,6 +5,8 @@ import re
 _COUNT = r"\s*(?:из|/|of)\s*\d+"
 PAGE_LABEL = re.compile(rf"(?:[-–—]\s*)?(?:(?:стр\.?|страница|page)\s*\d+(?:{_COUNT})?|"
                         rf"\d+{_COUNT})(?:\s*[-–—])?", re.IGNORECASE)
+# В PDF маркер бывает отдельным текстовым фрагментом, в том числе из символьного шрифта.
+LIST_MARK = re.compile(r"^\s*(?:([•‣∙·▪▫■□●◦◆►⁃\uf0a7\uf0b7])|([-–—])(?=\s|$)|(\d{1,3}|[А-ЯЁа-яё])[.)](?=\s|$))\s*")
 
 
 def large_image(boxes, width, height):

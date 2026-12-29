@@ -748,19 +748,26 @@ def batch_page(request: Request, bid: str):
 
 @app.get("/job/{jid}", response_class=HTMLResponse)
 def job_page(request: Request, jid: int, wf_error: str = ""):
-    job = core.get_job(jid)
-    if not job:
-        raise HTTPException(404)
-    state = core.load_state(jid) if job["status"] == "done" else None
+    # Вкладка должна получить ту версию, к которой относятся показанные решения.
+    state, problem = None, ""
+    with core.state_lock(jid):
+        job = core.get_job(jid)
+        if not job:
+            raise HTTPException(404)
+        if job["status"] == "done":
+            try:
+                state = reports.load_checked(jid)
+            except reports.Conflict as exc:
+                problem = str(exc)
     lg = read_log(jid, -1)                             # хвост журнала; дальше страница дочитывает новые строки сама
     bsize = len(core.list_jobs(batch=job["batch"])) if job.get("batch") else 1
     wf = None
-    if workflow.enabled() and job["status"] == "done":
+    if workflow.enabled() and state:
         d = workflow.due(job)
         wf = {"state": job.get("wf_state") or "", "label": workflow.STATES.get(job.get("wf_state") or "", ""),
               "actions": [(a, workflow.LABELS[a], workflow.ACTIONS[a][3]) for a in workflow.allowed(request.state.user, job)],
               "history": workflow.history(jid), "due": d.strftime("%d.%m.%Y") if d else "", "overdue": workflow.overdue(job),
-              "blockers": workflow.blockers(job), "error": wf_error[:300], "names": workflow.STATES,
+              "blockers": workflow.blockers(job, state=state), "error": wf_error[:300], "names": workflow.STATES,
               "alabels": dict(workflow.LABELS, reset="перепроверка — согласование заново")}
     ai_gap = ""
     if state and state.get("ai"):
@@ -769,7 +776,8 @@ def job_page(request: Request, jid: int, wf_error: str = ""):
     job["generation"] = core.edit_generation(job)
     return tpl.TemplateResponse(request, "job.html", ctx(request, "jobs", job=job, state=state, log=lg["text"],
                                                          log_offset=lg["offset"], log_cut=lg["truncated"], bsize=bsize,
-                                                         wf=wf, ai_gap=ai_gap, can_stop=_may_manage(request, job)))
+                                                         wf=wf, ai_gap=ai_gap, can_stop=_may_manage(request, job),
+                                                         job_problem=problem), status_code=409 if problem else 200)
 
 
 LOG_CHUNK = 256 * 1024
@@ -1226,7 +1234,7 @@ def _job_info(jid):
     if not job:
         raise HTTPException(404)
     job = _public_job(job)
-    state = core.load_state(jid) if job["status"] == "done" else None
+    state = reports.load_checked(jid) if job["status"] == "done" else None
     if state:
         job["verify"] = {k: state["verify"].get(k) for k in ("ok", "passed", "total", "files")}
         job["findings_list"] = state["findings"]
@@ -1267,9 +1275,7 @@ def _editable(jid, body):
 def _edit_finding(jid, fid, body):
     with core.state_lock(jid):
         job = _editable(jid, body)
-        state = core.load_state(jid)
-        if not state:
-            raise HTTPException(404)
+        state = reports.load_checked(jid)
         for f in state["findings"]:
             if f["id"] == fid:
                 if body.get("status") in ("new", "accepted", "rejected"):
@@ -1311,8 +1317,7 @@ async def api_finding(jid: int, fid: int, request: Request):
 def _rebuild(jid, summary, body):
     with core.state_lock(jid):
         job = _editable(jid, body)
-        reports.mark_dirty(job)
-        return reports.rebuild(job, core.load_state(jid), summary)
+        return reports.rebuild(job, reports.load_checked(jid), summary, new_revision=True)
 
 
 @app.post("/api/jobs/{jid}/rebuild")
@@ -1462,15 +1467,22 @@ async def api_bulk(request: Request):
         raise HTTPException(400, "status: new | accepted | rejected")
     items = collections.defaultdict(set)
     versions = {}
-    for it in (body.get("items") if isinstance(body.get("items"), list) else [])[:5000]:
+    rows = body.get("items")
+    if not isinstance(rows, list) or len(rows) > 5000:
+        raise HTTPException(400, "items: ожидается список не более чем из 5000 замечаний")
+    for it in rows:
         try:
+            if not isinstance(it, dict) or any(type(it[k]) not in (int, str) for k in ("job", "id")):
+                raise ValueError
             jid, fid = int(it["job"]), int(it["id"])
+            if not (0 < jid < 2**63 and 0 < fid < 2**63):
+                raise ValueError
             version = {k: it.get(k) for k in ("generation", "revision")}
             if versions.setdefault(jid, version) != version:
                 raise HTTPException(409, "В списке разные версии одного задания")
             items[jid].add(fid)
-        except (KeyError, TypeError, ValueError):
-            continue
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(400, "Каждое замечание должно содержать целые номера job и id") from exc
     user = getattr(request.state, "user", None)
     if users.own_only(user) is not None:                # разделение по отделам: только видимые задания
         items = {j: v for j, v in items.items() if users.job_visible(user, j)}
@@ -1508,11 +1520,15 @@ def _bulk(items, status, versions):
     done = {}
     with core.bulk_state_lock(items):
         jobs = {jid: _editable(jid, versions[jid]) for jid in items}
+        # Проверяем весь набор до изменения первого задания. Не держим в памяти
+        # одновременно до 5000 больших state.json. Блокировки действуют в обоих проходах.
+        for jid, ids in items.items():
+            state = reports.load_checked(jid)
+            if ids.difference(f["id"] for f in state["findings"]):
+                raise reports.Conflict("Список замечаний изменился. Обновите страницу")
         for jid, ids in items.items():
             with core.state_lock(jid):
-                state = core.load_state(jid)
-                if not state:
-                    continue
+                state = reports.load_checked(jid)
                 n = 0
                 for f in state["findings"]:
                     if f["id"] in ids and f.get("status") != status:
@@ -1621,8 +1637,9 @@ def settings_export(secrets_too: int = 0):
 @app.post("/settings/import")
 async def settings_import(request: Request, file: Annotated[UploadFile, File()]):
     try:
-        data = json.loads((await file.read()).decode("utf-8"))
-        assert isinstance(data, dict)
+        data = json.loads((await file.read()).decode("utf-8-sig"))
+        if not isinstance(data, dict):
+            raise TypeError
     except Exception:  # noqa
         raise HTTPException(400, "Файл не является выгрузкой настроек Корректора (ожидается JSON-объект)")
     def upd(st):

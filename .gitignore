@@ -6,3 +6,8 @@ app/BUILD
 .env
 .env.*
 .venv/
+.coverage
+.coverage.*
+htmlcov/
+coverage.json
+node_modules/

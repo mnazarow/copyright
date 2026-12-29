@@ -12,6 +12,7 @@
 import csv
 import io
 import json
+import math
 import os
 import re
 import threading
@@ -68,10 +69,13 @@ def _rows_from_bytes(data, filename):
             continue
     else:
         raise ValueError("файл не в UTF-8 и не в Windows-1251")
-    header = text.lstrip("\ufeff").splitlines()[0] if text.strip() else ""
+    # Экраны авторизации и ошибки обмена иногда приходят с HTTP 200 вместо CSV.
+    header = next((s for s in io.StringIO(text) if s.strip()), "")
+    if re.match(r"(?i)\s*<(?:!doctype\s+html|html|head|body)\b", header):
+        raise ValueError("вместо справочника получена HTML-страница")
     # разделитель — по строке заголовков; «;» и табуляция важнее запятой (в 1С запятая — десятичный знак)
     delim = ";" if ";" in header else "\t" if "\t" in header else ","
-    return list(csv.reader(io.StringIO(text), delimiter=delim))
+    return csv.reader(io.StringIO(text), delimiter=delim)
 
 
 def parse(data, filename="products.csv"):
@@ -89,7 +93,7 @@ def parse(data, filename="products.csv"):
     items = {}
     n = -1
     for n, r in enumerate(rows):
-        if n > MAX_ROWS:
+        if n >= MAX_ROWS:
             raise ValueError(f"в справочнике больше {MAX_ROWS:,} строк".replace(",", " "))
         art = str(r[0]).strip() if r else ""
         if not art or len(art) > 60:
@@ -185,6 +189,12 @@ def _fmt(v):
     return s.replace(".", ",")
 
 
+def _within_tolerance(actual, expected, tol):
+    """Граничное отклонение допустимо и при погрешности вычитания двух float."""
+    delta, limit = abs(actual - expected), max(abs(expected) * tol, 1e-9)
+    return delta <= limit or math.isclose(delta, limit, rel_tol=1e-12)
+
+
 def _cell_num(w):
     w = w.strip().strip(";:")
     return num(w) if re.fullmatch(NUM_RU, w) else None
@@ -268,7 +278,7 @@ def check_tables(pdf_path, ref, st):
 
     def cmp(page, art, name, val, row_text):
         p = items[art]["params"].get(name)
-        if p is None or val is None or abs(val - p["value"]) <= max(abs(p["value"]) * tol, 1e-9):
+        if p is None or val is None or _within_tolerance(val, p["value"], tol):
             return
         out.append({"kind": "table", "page": page, "article": items[art]["article"], "suggest": f"{p['raw']} {p['unit']}",
                     "text": row_text[:200], "title": f"Расхождение в таблице со справочником: {name}",
@@ -366,11 +376,17 @@ def check(dump, ref, st, pdf_path=None):
             p = it["params"].get(name)
             if not p:
                 continue
-            if unit_count[norm_unit(p["unit"])] > 1 and name.lower() not in low:
-                continue                               # «Высота, мм» и «Ширина, мм»: без названия в строке не различить
-            vals = [matched_number(m) for m in rx.finditer(low)]
+            matches = list(rx.finditer(low))
+            if unit_count[norm_unit(p["unit"])] > 1:
+                if name.lower() not in low:
+                    continue
+                if len(matches) > 1:
+                    # «Высота 300 мм, ширина 200 мм» — чужое значение не подтверждает параметр.
+                    label = re.compile(r"(?<!\w)" + re.escape(name.lower()) + r"\s*[:=—–]?\s*$")
+                    matches = [m for m in matches if label.search(low, 0, m.start())]
+            vals = [matched_number(m) for m in matches]
             vals = [v for v in vals if v is not None]
-            if not vals or any(abs(v - p["value"]) <= max(abs(p["value"]) * tol, 1e-9) for v in vals):
+            if not vals or any(_within_tolerance(v, p["value"], tol) for v in vals):
                 continue
             issues.append({"kind": "param", "page": page, "article": it["article"], "suggest": f"{p['raw']} {p['unit']}",
                            "text": row[:200], "title": f"Расхождение со справочником: {name}",
@@ -431,6 +447,8 @@ def sync(st, max_bytes=50 * 1024 * 1024):
                 if time.time() > deadline:
                     raise ValueError(f"выгрузка не скачалась за {SYNC_TIMEOUT // 60} мин")
             ctype = r.headers.get("content-type", "")
+            if ctype.lower().startswith("text/html"):
+                raise ValueError("вместо справочника получена HTML-страница")
         name = os.path.basename(url.split("?")[0]) or "products.csv"
         if not name.lower().endswith((".csv", ".txt", ".xlsx", ".xlsm")):
             name += ".xlsx" if ("spreadsheet" in ctype or bytes(buf[:2]) == b"PK") else ".csv"

@@ -432,8 +432,11 @@ def sha256(path):
 
 
 def _matches(path, side):
-    with open(side, encoding="utf-8") as fh:
-        return sha256(path) == (fh.read().split() or [""])[0]
+    # Для сравнения нужен только первый столбец. Повреждение кодировки
+    # сопроводительного файла не должно прерывать запрос проверки исключением.
+    with open(side, "rb") as fh:
+        expected = (fh.read(256).split() or [b""])[0]
+    return len(expected) == 64 and sha256(path).encode("ascii") == expected
 
 
 def _root(names):

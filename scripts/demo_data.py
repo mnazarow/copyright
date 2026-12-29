@@ -17,6 +17,9 @@ import os
 import random
 import shutil
 import sqlite3
+import tempfile
+from contextlib import ExitStack, closing
+from pathlib import Path
 
 EXTRA = [  # типичные смысловые ошибки — имитация находок языковой модели и LanguageTool в демо
     ("Пунктуация", "ai", "Насосы, работают", "Насосы работают", "работают", "Лишняя запятая между подлежащим и сказуемым."),
@@ -54,38 +57,48 @@ def main():
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--remove", action="store_true", help="удалить все демо-задания")
     a = ap.parse_args()
-    db = sqlite3.connect(os.path.join(a.data, "korrektor.db"))
+    if not a.remove and (a.count < 1 or a.days < 0):
+        ap.error("--count должен быть положительным, --days не может быть отрицательным")
+    path = Path(a.data, "korrektor.db")
+    if not path.is_file():
+        raise SystemExit("Не найдена база заданий korrektor.db")
+    with ExitStack() as rollback:
+        with closing(sqlite3.connect(path)) as db, db:
+            result = _run(a, db, rollback)
+        rollback.pop_all()
+    print(result)
+
+
+def _run(a, db, rollback):
     db.row_factory = sqlite3.Row
     cols = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
+    if not cols:
+        raise SystemExit("В базе данных нет таблицы заданий")
     for col, ddl in (("started", "TEXT"), ("owner", "TEXT DEFAULT ''"), ("author", "TEXT DEFAULT ''"),
                      ("department", "TEXT DEFAULT ''"), ("doc_type", "TEXT DEFAULT ''")):
         if col not in cols:
             db.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
 
     if a.remove:
-        ids = [r["id"] for r in db.execute("SELECT id FROM jobs WHERE batch LIKE 'demo-%'")]
+        ids = [r["id"] for r in db.execute("SELECT id FROM jobs WHERE batch LIKE 'demo-%' "
+                                           "AND (owner='demo' OR name LIKE '% (демо)')")]
+        if db.execute("PRAGMA table_info(job_events)").fetchone():
+            db.executemany("DELETE FROM job_events WHERE job=?", [(i,) for i in ids])
+        db.executemany("DELETE FROM jobs WHERE id=?", [(i,) for i in ids])
         for i in ids:
             shutil.rmtree(os.path.join(a.data, "jobs", str(i)), ignore_errors=True)
-        db.execute("DELETE FROM jobs WHERE batch LIKE 'demo-%'")
-        db.commit()
-        print(f"Удалено демо-заданий: {len(ids)}")
-        return
+        return f"Удалено демо-заданий: {len(ids)}"
 
     sp = os.path.join(a.data, "settings.json")
     st = {}
     if os.path.exists(sp):
         with open(sp, encoding="utf-8") as stream:
             st = json.load(stream)
-    keep = int(st.get("retention_days", 30) or 0)
-    if keep and keep < a.days:
-        st["retention_days"] = 0
-        with open(sp, "w", encoding="utf-8") as stream:
-            json.dump(st, stream, ensure_ascii=False, indent=1)
-        print(f"Настройка «Хранить задания, дней» была {keep} — установлено 0 (не удалять), иначе служба "
-              "удалит демо-задания с прошлыми датами. Верните значение после показа.")
+    retention = int(st.get("retention_days", 30) or 0)
 
     rnd = random.Random(a.seed)
-    src = [dict(r) for r in db.execute("SELECT * FROM jobs WHERE status='done' AND batch NOT LIKE 'demo-%' ORDER BY id")]
+    src = [dict(r) for r in db.execute("SELECT * FROM jobs WHERE status='done' "
+                                       "AND COALESCE(batch, '') NOT LIKE 'demo-%' ORDER BY id")]
     src = [j for j in src if os.path.exists(os.path.join(a.data, "jobs", str(j["id"]), "state.json"))]
     seen = set()
     src = [j for j in src if not (j["name"] in seen or seen.add(j["name"]))]
@@ -109,7 +122,6 @@ def main():
         version[base["name"]] = version.get(base["name"], 0) + 1
         v = version[base["name"]]
         progress = k / max(1, len(plan) - 1)                 # 0 — давно, 1 — сейчас
-        bid = f"demo-{t:%Y%m%d}"
         name = f"{base['name']} v{v} (демо)"
         sdir = os.path.join(a.data, "jobs", str(base["id"]))
         with open(os.path.join(sdir, "state.json"), encoding="utf-8") as stream:
@@ -136,6 +148,13 @@ def main():
             else:
                 f["status"] = "new"
         state["findings"] = fs
+        if "coverage" in state:
+            opts = state.get("report_options", {})
+            included = sum(f["status"] != "rejected"
+                           and (not opts.get("report_reviewed_only") or f["status"] == "accepted")
+                           and (opts.get("report_include_author", True) or f["type"] != "Требует проверки автором")
+                           for f in fs)
+            state["coverage"].update(found=len(fs), included=included, excluded=len(fs) - included)
         state["verify"]["count"] = len(fs)
         if rnd.random() < 0.06:
             state["verify"]["ok"] = False
@@ -145,16 +164,27 @@ def main():
                     c["detail"] = "демо"
             state["verify"]["passed"] = state["verify"]["total"] - 1
         dur = 6 + state["pages"] * rnd.uniform(0.25, 0.6) + (rnd.uniform(60, 240) if any(f["rule"] == "ai" for f in fs) else 0)
-        started = t + dt.timedelta(seconds=rnd.randint(1, 40))
-        finished = started + dt.timedelta(seconds=int(dur))
+        wait = dt.timedelta(seconds=rnd.randint(1, 40))
+        duration = dt.timedelta(seconds=int(dur))
+        # При утреннем запуске случайно выбранный рабочий час еще не наступил.
+        t = plan[k] = min(t, now - wait - duration)
+        bid = f"demo-{t:%Y%m%d}"
+        started = t + wait
+        finished = started + duration
         cur = db.execute("INSERT INTO jobs(batch,name,filename,created,started,finished,status,progress,step,pages,findings,"
                          "verify_ok,verify_score,size,settings,author,department,owner,doc_type) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                          (bid, name, base["filename"], t.isoformat(), started.isoformat(), finished.isoformat(), "done", 1,
                           "Готово", state["pages"], len(fs), 1 if state["verify"]["ok"] else 0,
                           f"{state['verify']['passed']}/{state['verify']['total']}", base["size"], "{}", author, dept, "demo", doc_type_of(base["name"])))
         jid = cur.lastrowid
+        if "revision" in cols:
+            # В выгрузках пока решения образца. Сервис пересоберет их при первом скачивании.
+            db.execute("UPDATE jobs SET revision=1 WHERE id=?", (jid,))
         ddir = os.path.join(a.data, "jobs", str(jid))
-        shutil.copytree(sdir, ddir, copy_function=_link, ignore=shutil.ignore_patterns("state.json", "stats.json", "timing.json"))
+        os.mkdir(ddir)
+        rollback.callback(shutil.rmtree, ddir, ignore_errors=True)
+        shutil.copytree(sdir, ddir, dirs_exist_ok=True, copy_function=_link,
+                        ignore=shutil.ignore_patterns("state.json", "stats.json", "timing.json"))
         with open(os.path.join(ddir, "state.json"), "w", encoding="utf-8") as stream:
             json.dump(state, stream, ensure_ascii=False)
         steps = [("Извлечение текста и координат (extract.py)", 0.25), ("Правила типографики, кодов и данных", 0.1),
@@ -166,15 +196,25 @@ def main():
         with open(os.path.join(ddir, "timing.json"), "w", encoding="utf-8") as stream:
             json.dump(timing, stream, ensure_ascii=False)
         made += 1
-    db.commit()
-    print(f"Создано демо-заданий: {made} (период {plan[0]:%d.%m.%Y} — {plan[-1]:%d.%m.%Y})")
+    if retention and retention < a.days:
+        st["retention_days"] = 0
+        with tempfile.NamedTemporaryFile("w", dir=a.data, encoding="utf-8", delete=False) as stream:
+            rollback.callback(Path(stream.name).unlink, missing_ok=True)
+            json.dump(st, stream, ensure_ascii=False, indent=1)
+        os.replace(stream.name, sp)
+        print(f"Настройка «Хранить задания, дней» была {retention} — установлено 0 (не удалять), иначе служба "
+              "удалит демо-задания с прошлыми датами. Верните значение после показа.")
+    return f"Создано демо-заданий: {made} (период {min(plan):%d.%m.%Y} — {max(plan):%d.%m.%Y})"
 
 
 def _link(s, d):
-    try:
-        os.link(s, d)
-    except OSError:
-        shutil.copy2(s, d)
+    # Пересборка перезаписывает отчеты и журналы. Общими могут быть только изображения страниц.
+    if Path(s).parent.name == "pages":
+        try:
+            return os.link(s, d)
+        except OSError:
+            pass
+    shutil.copy2(s, d)
 
 
 if __name__ == "__main__":

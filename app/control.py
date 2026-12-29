@@ -30,11 +30,7 @@ def overview(scope=None, department="", st=None):
     st = st or core.load_settings()
     now = dt.datetime.now()
     warn = int(st.get("remind_days") or 3)
-    try:
-        with open(notify.REMIND_FILE, encoding="utf-8") as stream:
-            reminded = json.load(stream)
-    except (OSError, ValueError):
-        reminded = {}
+    reminded = notify.reminder_dates()
     corr = correctors_by_dept()
     rows = []
     for j in core.list_jobs(100000, owner=scope):
@@ -115,7 +111,10 @@ def bitrix_task(st, jid, reason):
     if st.get("bitrix_group_id"):
         fields["GROUP_ID"] = int(st["bitrix_group_id"])
     res = _b24(st, "tasks.task.add", {"fields": fields})
-    task_id = (res or {}).get("task", {}).get("id") if isinstance(res, dict) else None
+    task = res.get("task") if isinstance(res, dict) else None
+    task_id = task.get("id") if isinstance(task, dict) else None
+    if not task_id:
+        raise ValueError("Битрикс24 не подтвердил создание задачи")
     mark = os.path.join(core.job_dir(jid), "bitrix.json")
     core.write_json_atomic(mark, {"task": task_id, "time": dt.datetime.now().isoformat(timespec="seconds"),
                                   "reason": reason})
