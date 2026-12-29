@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 import zlib
+from contextlib import closing, contextmanager, suppress
+from pathlib import Path
 
 from . import core
 
@@ -245,11 +247,31 @@ def _snapshot(dbcopy, plain, arc, flt, encrypted, safety):
     raise RuntimeError("Задания меняются во время копирования. Прежние архивы сохранены, повторите попытку")
 
 
+@contextmanager
+def _archive_guard(lock):
+    """Планировщик, ручное копирование и CLI не должны ротировать архивы во время восстановления."""
+    import fcntl
+    busy = "резервное копирование или восстановление уже выполняется"
+    if not lock.acquire(blocking=False):
+        raise RuntimeError(busy)
+    try:
+        with open(os.path.join(core.DATA, ".backup.lock"), "a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(busy) from exc
+            yield
+    finally:
+        lock.release()
+
+
 def run(st=None, reason="расписание", rotate=True, *, safety=False):
     """Создает архив. → путь к архиву. Исключение — при ошибке (текст попадает в статус)."""
-    st = st or core.load_settings()
-    if not _running.acquire(blocking=False):
-        raise RuntimeError("резервное копирование уже выполняется")
+    with _archive_guard(_running):
+        return _run(st or core.load_settings(), reason, rotate, safety)
+
+
+def _run(st, reason, rotate, safety):
     try:
         d = target_dir(st)
         data_real, dest_real = _check_destination(d)
@@ -327,7 +349,6 @@ def run(st=None, reason="расписание", rotate=True, *, safety=False):
                 os.remove(tmp)
         except OSError:
             pass
-        _running.release()
 
 
 SNAPSHOT_MAX = 16 * 1024 * 1024
@@ -340,12 +361,22 @@ def _add_tree(tar, root, arc, flt):
     нельзя — POSIX снимает при этом блокировки SQLite всего процесса, и запись в базу теряется."""
     root = os.path.abspath(root)
     added = set()
-    for dirpath, dirnames, filenames in os.walk(root):
+
+    def read_error(exc, path=None):
+        # Исчезновение временной папки допустимо. Ошибку чтения рабочих данных
+        # нельзя выдавать за пустой каталог и затем удалить последнюю полную копию.
+        rel = os.path.relpath(path or exc.filename or root, root)
+        if rel == "." or (rel.split(os.sep, 1)[0] in RESTORE_ITEMS
+                          and not isinstance(exc, (FileNotFoundError, NotADirectoryError))):
+            raise exc
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=read_error):
         rel = os.path.relpath(dirpath, root)
         darc = arc if rel == "." else f"{arc}/{rel}"
         try:
             ti = flt(tar.gettarinfo(dirpath, arcname=darc))
-        except OSError:
+        except OSError as exc:
+            read_error(exc, dirpath)
             dirnames[:] = []
             continue
         if ti is None:
@@ -664,14 +695,11 @@ _restoring = threading.Lock()
 
 
 def _db_copy(src_path, dst_path):
-    src = sqlite3.connect(src_path, timeout=30)
-    dst = sqlite3.connect(dst_path, timeout=30)
-    try:
-        with dst:
-            src.backup(dst)                         # замена «на лету»: открытые соединения видят новые данные
-    finally:
-        src.close()
-        dst.close()
+    # Если файл пропал, обычный connect создаст пустую базу и затрет ею рабочую.
+    uri = Path(src_path).absolute().as_uri() + "?mode=ro"
+    with (closing(sqlite3.connect(uri, uri=True, timeout=30)) as src,
+          closing(sqlite3.connect(dst_path, timeout=30)) as dst, dst):
+        src.backup(dst)                             # замена «на лету»: открытые соединения видят новые данные
 
 
 def restore(path, live=True, wait=120, safety_copy=True):
@@ -682,9 +710,7 @@ def restore(path, live=True, wait=120, safety_copy=True):
     from . import crypt
     path = os.fspath(path)
     core._claim_service()
-    if not _restoring.acquire(blocking=False):
-        raise RuntimeError("восстановление уже выполняется")
-    try:
+    with _archive_guard(_restoring):
         side = path + ".sha256"
         if os.path.exists(side) and not _matches(path, side):
             raise ValueError("копия не прошла проверку: контрольная сумма не совпадает — файл поврежден или изменен")
@@ -695,8 +721,6 @@ def restore(path, live=True, wait=120, safety_copy=True):
             raise ValueError(f"копия не расшифрована: {e}")
         res["file"] = os.path.basename(path)
         return res
-    finally:
-        _restoring.release()
 
 
 def _migrate_stage(src, legacy_prompt):
@@ -770,12 +794,12 @@ def _restore(path, live, wait, safety_copy):
                 raise RuntimeError("идет проверка или загрузка документа — дождитесь окончания и повторите")
         local = core.load_settings()
         if safety_copy:
-            safety = run(local, reason="перед восстановлением", rotate=False, safety=True)
+            safety = _run(local, reason="перед восстановлением", rotate=False, safety=True)
         if live:
             core.RESTORING.set()                    # замена файлов и базы: все запросы получают «подождите» (main.guard)
         stage = tempfile.mkdtemp(prefix=".restore-", dir=core.DATA)
         old = os.path.join(stage, "_old")
-        moved, db_replaced, preserve = [], False, False
+        moved, db_started, preserve = [], False, False
         os.makedirs(old)
         try:
             with tarfile.open(path, "r:gz") as tar:
@@ -794,18 +818,20 @@ def _restore(path, live, wait, safety_copy):
                         shutil.copyfileobj(source, dest)
             _migrate_stage(src, prompt)
             _prepare_restored_data(src, local)
-            if os.path.exists(core.DB_FILE):
+            had_db = os.path.exists(core.DB_FILE)
+            if had_db:
                 _db_copy(core.DB_FILE, os.path.join(old, "korrektor.db"))   # для отката
             for item in RESTORE_ITEMS:              # сначала файлы…
                 cur, new = os.path.join(core.DATA, item), os.path.join(src, item)
-                had = os.path.exists(cur)
+                had = os.path.lexists(cur)
+                moved.append((item, had))           # прерывание возможно сразу при возврате из replace
                 if had:
                     os.replace(cur, os.path.join(old, item))
-                moved.append((item, had))
                 if os.path.exists(new):
                     os.replace(new, cur)
+            # Сбой возможен и при закрытии соединения после фиксации SQLite.
+            db_started = True
             _db_copy(os.path.join(src, "korrektor.db"), core.DB_FILE)   # …затем база
-            db_replaced = True
             os.makedirs(core.JOBS, exist_ok=True)
             os.makedirs(core.BATCHES, exist_ok=True)
             core._settings_written()
@@ -820,6 +846,8 @@ def _restore(path, live, wait, safety_copy):
             for item, had in reversed(moved):       # откат: прежние файлы на место
                 cur = os.path.join(core.DATA, item)
                 try:
+                    if had and not os.path.lexists(os.path.join(old, item)):
+                        continue                    # перенос старых данных не состоялся
                     if os.path.isdir(cur) and not os.path.islink(cur):
                         shutil.rmtree(cur)
                     elif os.path.exists(cur):
@@ -829,9 +857,14 @@ def _restore(path, live, wait, safety_copy):
                 except OSError:
                     preserve = True
                     core.log.exception("откат %s", item)
-            if db_replaced and os.path.exists(os.path.join(old, "korrektor.db")):
+            if db_started:
                 try:
-                    _db_copy(os.path.join(old, "korrektor.db"), core.DB_FILE)
+                    if had_db:
+                        _db_copy(os.path.join(old, "korrektor.db"), core.DB_FILE)
+                    else:
+                        for suffix in ("-wal", "-shm", "-journal", ""):
+                            with suppress(FileNotFoundError):
+                                os.remove(core.DB_FILE + suffix)
                 except BaseException:
                     preserve = True
                     raise

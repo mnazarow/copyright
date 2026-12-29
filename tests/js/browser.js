@@ -86,6 +86,18 @@ async function testSettings(page, base) {
     if (target) assert(titles.some(s => s.includes(target)), target);
     else assert.equal(titles.length, 0);
   }
+  // Настройка из аналитики изменилась после открытия формы администратора.
+  const quotes = page.locator('#sform [name=typo_quotes]');
+  const inch = page.locator('#sform [name=typo_inch]');
+  assert(await quotes.isChecked() && await inch.isChecked());
+  const response = await page.request.post(base + '/settings/apply', {
+    headers: {Origin: base}, data: {key: 'typo_quotes', value: false}
+  });
+  assert(response.ok());
+  await page.locator('#set-typo_inch .switch').click();
+  await Promise.all([page.waitForURL(base + '/settings?saved=1'), page.click('#sform .savebar button')]);
+  assert(!await quotes.isChecked() && !await inch.isChecked());
+  assert(await page.locator('#sform [name=auth_required]').isChecked());
 }
 
 async function main() {

@@ -197,16 +197,28 @@ async function rebuild() {
   body.innerHTML = '<button id="rebuild"></button><span id="rebuild-msg"></span><textarea id="summary" data-orig="x">x</textarea>';
   initJob(1, 1, 3);
   for (const [data, status, result] of [[null,0,'связи'], [undefined,502,'502'], [{error:'ошибка'},400,'ошибка'],
-      [{detail:'детали'},409,'детали'], [{ok:false},200,'нарушения'], [{ok:true},200,'PASS']]) {
+      [{detail:'детали'},409,'детали'], [undefined,200,'подтвердил'], [null,200,'подтвердил'],
+      [{ok:true},200,'подтвердил'], [{ok:false,passed:24,total:25,count:1},200,'нарушения'],
+      [{ok:true,passed:25,total:25,count:1},200,'PASS']]) {
     if (status) respond(data,status); else offline();
     $('#rebuild').click();
+    check($('#rebuild').disabled && $('#summary').readOnly);
     await settle();
     check($('#rebuild-msg').textContent.includes(result));
     eq(requests.at(-1).body.summary, status ? 'итог' : undefined);
     fill($('#summary'),'итог');
-    if (status === 200) await advance(1200);
+    if (data?.total) await advance(1200);
+    else check(!$('#rebuild').disabled && !$('#summary').readOnly);
+    // Имитация новой страницы после успешной перезагрузки.
+    $('#rebuild').disabled = $('#summary').readOnly = false;
   }
   eq(location.reloads,2);
+  $('#summary').remove();
+  respond({detail:'не удалось собрать'},409);
+  $('#rebuild').click();
+  await settle();
+  eq(requests.at(-1).body,{generation:1,revision:3});
+  check(!$('#rebuild').disabled && $('#rebuild-msg').textContent.includes('не удалось собрать'));
 }
 
 async function settings() {
@@ -248,6 +260,11 @@ async function integrations() {
   for (const fn of [() => testLdap(b), () => verifyBackup('1 + 2', b), () => restoreBackup('1 + 2', b)]) {
     offline(); await fn();
     check(out.textContent.includes('offline'));
+    for (const [data,status,detail] of [[null,200,'200'],[{detail:'нет копии'},404,'нет копии'],
+      [{ok:true,answer:'готово'},500,'500'],[{ok:false,answer:'повреждена'},200,'повреждена']]) {
+      respond(data,status); await fn();
+      check(out.textContent.includes('❌') && out.textContent.includes(detail) && !b.disabled);
+    }
     respond({ok:true, answer:'работает'}); await fn();
     check(out.textContent.includes('работает'));
   }

@@ -156,7 +156,7 @@ def load_settings():
             cached = _settings_cache["value"] if _settings_cache["key"] == key else None
         if cached is not None:
             return {k: v if isinstance(v, _SCALARS) else copy.deepcopy(v) for k, v in cached.items()}
-    st = _load_settings_file()
+    st = _load_settings_file(key)
     if key is not None and _settings_key() == key:        # файл не меняли во время чтения
         with _settings_cache_lock:
             _settings_cache.update(key=key, value=copy.deepcopy(st))
@@ -168,7 +168,7 @@ def _settings_written():
         _settings_cache.update(key=None, value=None)
 
 
-def _load_settings_file():
+def _load_settings_file(key):
     st = copy.deepcopy(DEFAULTS)
     saved = {}
     if os.path.exists(SETTINGS_FILE):
@@ -197,7 +197,10 @@ def _load_settings_file():
     if saved and version < SETTINGS_VERSION:
         _migrate(st)
         try:
-            save_settings(st)
+            # Пока читали и обновляли старый формат, администратор мог уже сохранить новые настройки.
+            with _lock:
+                if key is not None and _settings_key() == key:
+                    save_settings(st)
         except OSError:
             pass
     return st

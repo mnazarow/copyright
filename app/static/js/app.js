@@ -226,12 +226,22 @@ function initJob(id, generation, revision) {
     const msg = $('#rebuild-msg'); msg.textContent = 'Сборка отчета и 25 проверок…';
     const sm = $('#summary'), body = {generation, revision};
     if (sm && sm.value !== sm.dataset.orig) body.summary = sm.value;     // итог отправляется, только если его изменили
-    let resp = null, r = {};
+    const button = $('#rebuild');
+    button.disabled = true;
+    if (sm) sm.readOnly = true;
+    let r;
     try {
-      resp = await fetch(`/api/jobs/${id}/rebuild`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-      r = await resp.json().catch(() => ({}));
-    } catch (e) { msg.textContent = 'Нет связи с сервером — отчет не пересобран'; return; }
-    if (!resp.ok) { msg.textContent = 'Отчет не пересобран: ' + (r.error || r.detail || resp.status); return; }
+      const resp = await fetch(`/api/jobs/${id}/rebuild`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      r = await resp.json().catch(() => null);
+      if (!resp.ok) throw Error(r?.error || r?.detail || resp.status);
+      if (typeof r?.ok !== 'boolean' || ![r.passed, r.total, r.count].every(Number.isInteger))
+        throw Error('сервер не подтвердил результат сборки');
+    } catch (e) {
+      msg.textContent = 'Нет подтверждения пересборки. Проверьте состояние связи и отчета. ' + e.message;
+      button.disabled = false;
+      if (sm) sm.readOnly = false;
+      return;
+    }
     msg.textContent = r.ok ? `Готово: замечаний в отчете — ${r.count}, проверка ${r.passed}/${r.total} PASS` : `Проверка ${r.passed}/${r.total}: есть нарушения — см. список проверок`;
     setTimeout(() => location.reload(), 1200);
   });
@@ -267,25 +277,28 @@ function initSettings() {
     if (el) { el.classList.add('open', 'focus'); setTimeout(() => el.scrollIntoView({block: 'center'}), 50); }
   }
 }
+async function postStatus(url, btn, out, body) {
+  btn.disabled = true;
+  try {
+    const resp = await fetch(url, {method: 'POST', headers: {Accept: 'application/json'}, body});
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data) throw Error(data?.error || data?.detail || `ответ сервера ${resp.status} ${resp.statusText}`);
+    out.textContent = data.ok === true ? '✅ ' + (data.answer || 'связь есть')
+      : '❌ ' + (data.error || data.detail || data.answer || 'ошибка');
+  } catch (e) {
+    out.textContent = '❌ Ошибка связи с сервером. ' + e.message;
+  } finally { btn.disabled = false; }
+}
 async function testLdap(btn) {
   const out = btn.nextElementSibling, fd = new FormData();
   fd.append('login', $('#ldap-login').value); fd.append('password', $('#ldap-pw').value);
   out.textContent = 'Проверка…';
-  const r = await fetch('/settings/test-ldap', {method: 'POST', body: fd}).then(x => x.json()).catch(e => ({ok: false, error: String(e)}));
-  out.textContent = r.ok ? '✅ ' + r.answer : '❌ ' + r.error;
+  await postStatus('/settings/test-ldap', btn, out, fd);
 }
 async function testConn(url, btn, out) {
   out = out || btn.nextElementSibling;
   out.textContent = url.startsWith('/settings/test') ? 'Проверка… (используются сохраненные настройки)' : 'Выполняется…';
-  btn.disabled = true;
-  let r;
-  try {
-    const resp = await fetch(url, {method: 'POST', headers: {'Accept': 'application/json'}});
-    r = await resp.json().catch(() => ({ok: false, error: `ответ сервера ${resp.status} ${resp.statusText}`}));
-    if (!resp.ok && r.ok === undefined) r = {ok: false, error: r.error || r.detail || `ошибка ${resp.status}`};
-  } catch (e) { r = {ok: false, error: 'нет связи с сервером: ' + e}; }
-  btn.disabled = false;
-  out.textContent = r.ok ? '✅ ' + (r.answer || 'связь есть') : '❌ ' + (r.error || r.detail || 'ошибка');
+  await postStatus(url, btn, out);
 }
 async function restoreBackup(name, btn) {
   const word = prompt('Восстановить данные из копии ' + name + '?\n\nЗадания, пользователи, настройки и журнал будут заменены ' +
@@ -293,15 +306,11 @@ async function restoreBackup(name, btn) {
   if (word === null) return;
   const out = btn.parentElement.querySelector('.bk-out'); out.textContent = 'Восстановление… не закрывайте страницу';
   const fd = new FormData(); fd.append('confirm', word.trim());
-  const r = await fetch('/settings/backups/' + encodeURIComponent(name) + '/restore', {method: 'POST', body: fd})
-    .then(x => x.json()).catch(e => ({ok: false, error: String(e)}));
-  out.textContent = r.ok ? '✅ ' + r.answer : '❌ ' + r.error;
+  await postStatus('/settings/backups/' + encodeURIComponent(name) + '/restore', btn, out, fd);
 }
 async function verifyBackup(name, btn) {
   const out = btn.parentElement.querySelector('.bk-out'); out.textContent = 'Проверка целостности…';
-  const r = await fetch('/settings/backups/' + encodeURIComponent(name) + '/verify', {method: 'POST'})
-    .then(x => x.json()).catch(e => ({ok: false, answer: String(e)}));
-  out.textContent = (r.ok ? '✅ ' : '❌ ') + r.answer;
+  await postStatus('/settings/backups/' + encodeURIComponent(name) + '/verify', btn, out);
 }
 async function genToken(btn) {
   if (!confirm('Создать новый токен API? Старый перестанет работать.')) return;

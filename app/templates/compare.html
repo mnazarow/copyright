@@ -22,11 +22,11 @@
     {% if res %}<a class="btn small ghost" href="/compare/export?a={{ a }}&b={{ b }}">CSV</a>{% endif %}
   </form>
   {% if not res %}
-    <div class="notice info">{% if a and b and a == b %}Выберите два разных задания.{% elif a or b %}Выберите обе версии. Оба задания должны быть в статусе «Готово».{% else %}Выберите старую и новую версию документа. Удобнее всего открыть сравнение кнопкой «Сравнить версии» на странице задания — предыдущая версия подставится сама.{% endif %}</div>
+    <div class="notice info">{% if a and b and a == b %}Выберите два разных задания.{% elif a and b %}Для сравнения нужны два готовых задания с читаемым текстом. Проверьте результаты распознавания обеих версий.{% elif a or b %}Выберите обе версии. Оба задания должны быть в статусе «Готово».{% else %}Выберите старую и новую версию документа. Удобнее всего открыть сравнение кнопкой «Сравнить версии» на странице задания — предыдущая версия подставится сама.{% endif %}</div>
   {% else %}
   {% if not res.same_family %}<div class="notice warn">Названия документов различаются — возможно, это разные документы. Сравнение все равно выполнено.</div>{% endif %}
   <div class="akpis">
-    <div class="akpi"><b>{{ res.fixed|length }}</b><span>исправлено{% if res.fixed_pct is not none %} · {{ res.fixed_pct }} %{% endif %}</span><i><span class="delta good">✓ ошибок больше нет</span></i></div>
+    <div class="akpi"><b>{{ res.fixed|length }}</b><span>исправлено{% if res.fixed_pct is not none %} · {{ res.fixed_pct }} %{% endif %}</span><i>по прочитанному тексту</i></div>
     <div class="akpi"><b>{{ res.remain|length }}</b><span>осталось</span><i class="muted">есть в обеих версиях</i></div>
     <div class="akpi"><b>{{ res.new|length }}</b><span>новых</span><i>{% if res.new %}<span class="delta bad">! появились в новой версии</span>{% else %}<span class="delta good">✓ нет</span>{% endif %}</i></div>
     <div class="akpi"><b>{{ res.a.density }} → {{ res.b.density }}</b><span>на 10 страниц</span>
@@ -62,6 +62,8 @@
   <div class="card" style="margin-bottom:16px"><h3>✓ Исправлено ({{ res.fixed|length }})</h3>{% if res.fixed %}{{ rows(res.fixed, 'fixed') }}{% else %}<p class="muted">Нет.</p>{% endif %}</div>
   <div class="card" style="margin-bottom:16px"><h3>○ Осталось ({{ res.remain|length }})</h3>{% if res.remain %}{{ rows(res.remain, 'remain') }}{% else %}<p class="muted">Нет.</p>{% endif %}</div>
   <div class="card" style="margin-bottom:16px"><h3>! Новые ошибки ({{ res.new|length }})</h3>{% if res.new %}{{ rows(res.new, 'new') }}{% else %}<p class="muted">Нет.</p>{% endif %}</div>
+  {% if res.unverified %}<div class="card"><h3>Не проверено ({{ res.unverified|length }})</h3>
+    <p class="notice warn">Не удалось прочитать эти страницы новой версии. Сверьте их вручную или повторите распознавание.</p>{{ rows(res.unverified, 'unverified') }}</div>{% endif %}
   {% if res.hidden %}<div class="card"><h3>Нет в отчете, но фрагмент остался в тексте ({{ res.hidden|length }})</h3>
     <p class="muted">Правило отключено, замечание отклонено или проверка шла с другими настройками. Проверьте эти места вручную.</p>{{ rows(res.hidden, 'hidden') }}</div>{% endif %}
   {% endif %}

@@ -478,8 +478,8 @@ def compare_api(a: int, b: int):
     from . import compare
     res = compare.compare(a, b)
     if not res:
-        raise HTTPException(404, "Оба задания должны быть готовы")
-    return {k: (len(v) if isinstance(v, list) and k in ("fixed", "remain", "hidden", "new") else v) for k, v in res.items()
+        raise HTTPException(404, "Оба задания должны быть готовы и содержать читаемый текст")
+    return {k: (len(v) if isinstance(v, list) and k in ("fixed", "remain", "hidden", "new", "unverified") else v) for k, v in res.items()
             if k not in ("a", "b")} | {"a": a, "b": b, "details": compare.rows_csv(res)}
 
 

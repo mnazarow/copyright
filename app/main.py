@@ -1562,12 +1562,13 @@ def grouped():
 def settings_page(request: Request, saved: int = 0, applied: str = "", bsaved: str = "", berror: str = "",
                   psaved: str = "", perror: str = ""):
     st = core.load_settings()
+    initial = st.copy()
     if applied and applied in PROFILES:
         st.update(profile_overrides(applied))
     prompt_info = run_prompt_info()
     from . import backup as _bk
     bstat, blist = _bk.status(), _bk.listing(st)
-    return tpl.TemplateResponse(request, "settings.html", ctx(request, "settings", groups=grouped(), vals=st, saved=saved,
+    return tpl.TemplateResponse(request, "settings.html", ctx(request, "settings", groups=grouped(), vals=st, initial=initial, saved=saved,
                                                               applied=applied, prompt=prompt_info,
                                                               bstat=bstat, blist=blist[:15], bsaved=bsaved[:80],
                                                               berror=berror[:300], psaved=psaved[:20],
@@ -1596,6 +1597,8 @@ def run_prompt_info():
 
 def texthash(v):
     import hashlib
+    if isinstance(v, list):
+        v = sorted(v)  # Порядок флажков формы может отличаться от порядка в настройках.
     return hashlib.sha1(str(v or "").replace("\r\n", "\n").strip().encode()).hexdigest()[:16]
 
 
@@ -1611,20 +1614,20 @@ async def settings_save(request: Request):
         old.update(st)
         for s in S:
             k = s["key"]
-            if s["type"] == "bool":
-                st[k] = k in form
-            elif s["type"] == "multi":
-                st[k] = core.coerce(k, form.getlist(k))
-            elif s["type"] == "secret":
+            if s["type"] == "secret":
                 v = form.get(k, "")
                 if v and set(v) != {"•"}:
                     st[k] = v.strip()
                 elif form.get(k + "__clear"):
                     st[k] = ""
-            elif s["type"] == "text" and k in form and form.get("h__" + k) == texthash(form.get(k)):
-                continue                               # поле не меняли: сохраняем текущее (белый список мог пополниться)
-            elif k in form:
-                st[k] = core.coerce(k, form.get(k))
+                continue
+            # Только присутствие поля в форме отличает снятый флажок от пропущенной настройки.
+            original = form.get("h__" + k)
+            if k not in form and (not original or s["type"] not in ("bool", "multi")):
+                continue
+            value = core.coerce(k, form.getlist(k) if s["type"] == "multi" else form.get(k))
+            if original != texthash(value):
+                st[k] = value  # Не затираем более свежую запись из другой вкладки.
     st = core.update_settings(upd)
     core.apply_log_level(st)
     changed = [k for k in SCHEMA if old.get(k) != st.get(k)]

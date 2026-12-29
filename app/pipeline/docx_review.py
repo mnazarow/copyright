@@ -190,6 +190,9 @@ def _find(texts, quote, marker=""):
     unique = True
     for p, text in texts:
         i = text.find(quote)
+        if marker and i >= 0:
+            # После ручной замены слов в пункте по-прежнему важна его нумерация.
+            lines = "".join(_text(r, "\n") for r in _runs(p))
         while i >= 0:
             if first is None:
                 first = p, i
@@ -197,7 +200,12 @@ def _find(texts, quote, marker=""):
                 unique = False
                 if not marker:
                     break
-            if marker and text[:i].rstrip().endswith(marker):
+            if marker:
+                before = lines[:i].rsplit("\n", 1)[-1].strip()
+                explicit = before == marker or (len(marker) == 1 and before.endswith(" " + marker))
+                if not explicit and (before or not _numbered(p)):
+                    i = text.find(quote, i + 1)
+                    continue
                 if marked is not None:
                     return marked[0], marked[1], False
                 marked = p, i
@@ -206,7 +214,7 @@ def _find(texts, quote, marker=""):
             break
     if marked:
         return marked[0], marked[1], True
-    return (*first, unique) if first else None
+    return (*first, unique and not marker) if first else None
 
 
 _INVISIBLE = str.maketrans("", "", "\u00ad\u200b\u2060\ufeff")
@@ -256,7 +264,8 @@ def _point_target(signs, quote, marker):
     marked, plain, completed = {}, {}, False
     truncated = len(stem.split()) >= 10  # layout._ending оставляет последние десять слов.
     for p, pos, text, end in signs:
-        if not text.endswith(stem, 0, end):
+        # В новой редакции исходника «Код 5.» мог стать «Код 5.6.».
+        if text[end + 1:end + 2] not in ("", " ") or not text.endswith(stem, 0, end):
             continue
         prefix = text[:end - len(stem)]
         before = prefix.rstrip()

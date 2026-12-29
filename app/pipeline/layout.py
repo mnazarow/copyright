@@ -19,7 +19,8 @@ _MEASURE_END = re.compile(rf"\d\s*(?!шт\.){UNIT}\.$")
 _WORD = re.compile(r"(?<![\w-])([А-ЯЁа-яё]+)[-\u00ad‐]$")
 _SUFFIX = re.compile(r"^([а-яё]+|[А-ЯЁ]+)(?![\w-])")
 _STANDARD = r"(?:ГОСТ(?:\s+[РP])?(?:\s+(?:ИСО|МЭК|ISO|IEC))?|ТУ(?:\s+РФ)?|ОСТ|СТО|СП|СНиП|ISO|DIN|EN|IEC|МЭК)"
-_CODE = re.compile(rf"(?<!\w)(?:{_STANDARD}\s+(?:[А-ЯA-Z]+\s+)?\d[\d.\-‐‑]*|\d{{2,}}(?:[.\-‐‑]\d+){{2,}})[-‐‑]$")
+_CODE = re.compile(rf"(?<!\w)(?:{_STANDARD}\s+(?:[А-ЯA-Z]+\s+)?\d[\d.\-‐‑–]*|\d{{2,}}(?:[.\-‐‑–]\d+){{2,}})[-‐‑–\u00ad]$")
+_DATE = re.compile(r"(?:\d{1,2}\.\d{1,2}\.\d{4}|\d{4}-\d{2}-\d{2})")
 
 
 def _adjacent(left, right, same_row=False):
@@ -215,7 +216,7 @@ def _split(page, a, b, n, compounds, following=None):
     pg = page["pdf_page"]
     ocr = page.get("ocr", False) or (following or {}).get("ocr", False)
     left, right = a["text"], b["text"]
-    if not left.endswith(("-", "\u00ad", "‐", "‑")) and not _DESIGNATION.search(left):
+    if not left.endswith(("-", "\u00ad", "‐", "‑", "–")) and not _DESIGNATION.search(left):
         return
     x = _CODE.search(left) or _DESIGNATION.search(left) or _MODEL.search(left)
     if ocr and not x:
@@ -229,7 +230,9 @@ def _split(page, a, b, n, compounds, following=None):
     rule, typ = "designation_break", "Типографика"
     if x and y:
         before, after = x[0], y[0]
-        fixed = re.sub(r"\s+", " ", before + " " + after) if before[-1].isalpha() else before + after
+        if _DATE.fullmatch(before[:-1]) and _DATE.fullmatch(after):
+            return
+        fixed = re.sub(r"\s+", " ", before + " " + after) if before[-1].isalpha() else before.replace("\u00ad", "-") + after
         note = "Обозначение разорвано между строками. Наберите его неразрывно, сохранив знаки и все цифры."
     elif ((x := _WORD.search(left)) and (y := re.match(r"^[А-ЯЁ]+", right))
           and x[1] + y[0] in {"ГОСТ", "МЭК", "ТУ", "СТО", "ОСТ", "ТЭН", "ДН", "ГВС", "ХВС"}):
@@ -337,7 +340,8 @@ def _continues(prev, current, kind, start, at=0):
             return False
     if kind in ("number", "letter"):
         return True  # последовательность номеров проверяется отдельно
-    if markers[start][1][0] != next_markers[at][1][0]:
+    left_mark, right_mark = markers[start][1][0], next_markers[at][1][0]
+    if left_mark.strip() != right_mark.strip():
         return False
     if at:
         return True  # граница страниц и отступ продолжения проверены в _continued_ending
@@ -345,7 +349,7 @@ def _continues(prev, current, kind, start, at=0):
             rows[-1]["y"] > .70 * p["page_height"] and right["y"] < .30 * q["page_height"]):
         return True
     # На коротких страницах без заголовков продолжение должно быть однородным с обеих сторон.
-    return (len(rows) >= 2 and len(following) >= 2 and
+    return (left_mark == right_mark and len(rows) >= 2 and len(following) >= 2 and
             all(k == kind for k, _ in markers) and all(k == kind for k, _ in next_markers))
 
 
@@ -439,12 +443,28 @@ def _layout_pages(idx):
         return [r for r in p.get(key + "_rows", []) if repeated[key, r["text"].strip()] < 2
                 and not r["text"].strip().isdecimal() and not PAGE_LABEL.fullmatch(r["text"].strip())]
 
+    prev = None
     for p in pages:
         ocr = p.get("ocr", False)
         body = [r for r in p["lines"] if not PAGE_LABEL.fullmatch(r["text"].strip())]
         rows = _columns(_rows(margin(p, "head") + body + margin(p, "foot"), ocr))
         source = norm(" ".join([ln["text"] for ln in p["lines"]] + p.get("head", []) + p.get("foot", [])))
-        yield dict(p, source_text=source), rows, [_marker(r, ocr) for r in rows]
+        markers = [_marker(r, ocr) for r in rows]
+        current = dict(p, source_text=source), rows, markers
+        # «ГОСТ 12.1.030- / 81. Монтаж...» заканчивается годом, который похож на номер пункта.
+        for i, row in enumerate(rows):
+            if not re.match(r"\d{2}\.\s", row["text"]):
+                continue
+            if i and _adjacent(rows[i - 1], row):
+                left = rows[i - 1]
+            elif not i and prev and _page_edge(prev, current):
+                left = prev[1][-1]
+            else:
+                continue
+            if _CODE.search(left["text"]):
+                markers[i] = None, None
+        yield current
+        prev = current
 
 
 def check(idx, st, passes):

@@ -144,6 +144,23 @@ def _join(parts):
     return {"bbox": (x0, y0, x1, y1), "spans": [{"text": chars_txt, "size": size}], "_src": src}
 
 
+def join_detached_periods(rows):
+    """В PDF точка бывает в отдельном слое. Восстанавливаем исходную цитату до проверки."""
+    if not any(r["text"].strip() == "." for r in rows):
+        return
+    ordered = sorted(rows, key=lambda r: (r["y"], r["x"]))
+    joined = set()
+    for i in range(1, len(ordered)):
+        line, dot = ordered[i - 1], ordered[i]
+        if (dot["text"].strip() == "." and line["text"][-1] not in ".…"
+                and line["y"] == dot["y"] and line["height"] == dot["height"]
+                and abs(dot["x"] - line["right"]) < .15 * line["height"]):
+            line["text"] += "."
+            line["right"] = dot["right"]
+            joined.add(id(dot))
+    rows[:] = [r for r in rows if id(r) not in joined]
+
+
 PROGRESS = bool(os.environ.get("KORREKTOR_PROGRESS"))      # ход разбора для журнала задания (строки «@progress N/M»)
 for pno, page in enumerate(doc, 1):
     if PROGRESS:
@@ -168,6 +185,8 @@ for pno, page in enumerate(doc, 1):
             zone.append({"block": bi, "line": li, "y": round(y0, 1), "text": txt,
                          "x": round(x0, 1), "right": round(x1, 1), "height": round(y1 - y0, 1),
                          "last": li == len(bl) - 1})
+    for zone in (head_rows, lines, foot_rows):
+        join_detached_periods(zone)
     head, foot = [r["text"] for r in head_rows], [r["text"] for r in foot_rows]
     # Нумерация всегда физическая: номер = порядковый номер страницы в файле.
     # Печатные номера из колонтитулов сохраняем отдельно и используем только для сверки.

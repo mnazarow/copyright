@@ -26,11 +26,11 @@ NB = " "
 _FACTOR = r"\d+(?:[.,]\d+)?"
 _RANGE = re.compile(rf"(?<![\w./\-№])({_FACTOR})-({_FACTOR})(?={_UNIT}(?!\w)|(?![\w./\-]))")
 _WITH_UNIT = re.compile(rf"\s*{_UNIT}(?!\w)")
-_TIMES = r"\s*[хx×*]\s*"
+_TIMES = r"\s*[хxХX×*]\s*"
 _ARTICLE_LABEL = re.compile(r"\b(?:артикул|арт\.|код)\s*[:№]?\s*[«\"(]?$", re.IGNORECASE)
 _ADDRESS_LABEL = re.compile(r"\b(?:д\.|дом|стр\.|строение|корп\.|корпус|вл\.|владение|оф\.|офис|кв\.|квартира)"
                             r"\s*№?\s*$", re.IGNORECASE)
-_TOKEN_PREFIX = re.compile(r"[\w./*#‑-]*$")
+_TOKEN_PREFIX = re.compile(r"(?:[\w./*#‑-]|(?<=\d),(?=\d))*$")
 _NUMERIC_RULES = {"unit", "range", "digitword", "decimal", "degree", "thousands"}
 _DIMENSIONS = re.compile(
     rf"(?<![\w.*#-])(?<!\d,){_FACTOR}(?:{_TIMES}{_FACTOR})+"
@@ -118,10 +118,11 @@ def _dimensions(idx, st):
     comma = st.get("decimal_separator", "comma") == "comma"
     for page, zone, row in each_line(idx):
         text = row["text"]
-        if not any(c in text for c in "хx×*"):
+        if not any(c in text for c in "хxХX×*"):
             continue
         for m in _DIMENSIONS.finditer(text):
-            if _in_code(text, m.start()):
+            # Без единицы измерения «30Х13» может быть маркой стали.
+            if _in_code(text, m.start()) or (not m["unit"] and re.search("[ХX]", m[0])):
                 continue
             good = m[0]
             notes = []
@@ -157,9 +158,12 @@ def typography(idx, st):
                         "Пропущен пробел между обозначением (числом) и следующим словом.",
                         cond=lambda m, _: not (st.get("typo_unit") and re.fullmatch(_UNIT, m[2]) and m[1].isdigit()))
     if st.get("typo_double_space"):
-        H += rule_regex(idx, "dspace", r"([^\s=])[  ]{2,}([^\s=])", r"\1 \2", "Типографика",
+        H += rule_regex(idx, "dspace", r"([^\s=])[  ]{2,}(?=[^\s=])", r"\1 ", "Типографика",
                         "Двойной пробел между словами.")
     if st.get("typo_degree"):
+        H += rule_regex(idx, "degree", r"(\d)(\s*)°\s+([СC])(?=$|[.,;:!?)\]])",
+                        lambda m: m[1] + (m[2] or NB) + "°" + m[3],
+                        "Типографика", "Знак градуса в обозначении °С не отделяется от буквы.", need="°")
         H += rule_regex(idx, "degree", r"(\d)?(\s*)[\u02da\u00ba](?:\s*([CС])(?![\wА-яЁё]))?",
                         lambda m: ((m.group(1) + NB if m.group(1) else m.group(2)) + "\u00b0" + m.group(3)) if m.group(3)
                         else (m.group(1) or "") + m.group(2) + "\u00b0",
@@ -191,7 +195,7 @@ def typography(idx, st):
                         cond=lambda m, t: " = " not in m.group(0), need="=")
     if st.get("typo_unit"):
         # «20x30мм» — последняя величина начинается после буквы, обозначающей умножение.
-        H += rule_regex(idx, "unit", rf"(?<!\d,)(?:(?<![\w.])|(?<=\d[xх]))({_FACTOR})({_UNIT})(?!\w)",
+        H += rule_regex(idx, "unit", rf"(?<!\d,)(?:(?<![\w.])|(?<=\d[xхXХ]))({_FACTOR})({_UNIT})(?!\w)",
                         r"\1" + NB + r"\2", "Типографика",
                         "Между числом и единицей измерения нужен неразрывный пробел (п. 5.3, ГОСТ 8.417).",
                         cond=_is_measurement)

@@ -138,7 +138,12 @@ function downloadBlob(name, blob) {
 }
 
 function toCsv(head, rows) {
-  const q = v => { v = v === null || v === undefined ? '' : String(v); return /[;"\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+  const q = value => {
+    let v = String(value ?? '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]/gu, '');
+    // Как в серверном экспорте, формулоподобный текст из документа сохраняем как текст.
+    if (typeof value === 'string' && /^[=+\-@\t\r]/.test(v)) v = "'" + v;
+    return /[;"\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+  };
   return '﻿' + [head].concat(rows).map(r => r.map(q).join(';')).join('\r\n');
 }
 
@@ -270,12 +275,14 @@ function initFilters(defaults, cb) {
 async function getJson(url) {
   const r = await fetch(url, {headers: {Accept: 'application/json'}});
   if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
-  return r.json();
+  const result = await r.json();
+  if (!result || typeof result !== 'object') throw Error('Некорректный ответ сервера');
+  return result;
 }
 async function postJson(url, body) {
   const r = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.detail || j.error || r.statusText);
+  const j = await r.json().catch(() => null);
+  if (!r.ok || j?.ok !== true) throw new Error(j?.detail || j?.error || (r.ok ? 'Сервер не подтвердил действие' : r.statusText));
   return j;
 }
 
@@ -421,15 +428,20 @@ async function initAnalytics() {
 let analyticsRequest = 0, explorerRequest = 0, trendsRequest = 0;
 async function loadAnalytics() {
   const request = ++analyticsRequest;
-  ++explorerRequest;
+  const explorer = ++explorerRequest;
+  clearExplorer('Загрузка…');
   loadingState(true);
-  let d;
-  try { d = await getJson('/api/analytics?' + qs()); }
-  catch (e) { if (request !== analyticsRequest) return; alert('Не удалось получить данные аналитики: ' + e.message); loadingState(false); return; }
-  if (request !== analyticsRequest) return;
-  fillOptions(d.options);
-  renderAnalytics(d);
-  loadExplorer();
+  try {
+    const d = await getJson('/api/analytics?' + qs());
+    if (request !== analyticsRequest) return;
+    fillOptions(d.options);
+    renderAnalytics(d);
+    loadExplorer();
+  } catch (e) {
+    if (request !== analyticsRequest) return;
+    if (explorer === explorerRequest) clearExplorer('Не удалось получить замечания');
+    alert('Не удалось получить данные аналитики: ' + e.message);
+  }
   loadingState(false);
 }
 
@@ -670,22 +682,35 @@ function renderUnknown(rows) {
   $$('[data-w1]', box).forEach(b => b.onclick = () => add([rows[b.dataset.w1].word]));
 }
 
+function clearExplorer(message) {
+  EX.rows = [];
+  $('#ex-table tbody').replaceChildren();
+  $('#ex-count').textContent = message;
+  $('#ex-page').textContent = '';
+  $('#ex-prev').disabled = $('#ex-next').disabled = true;
+  bulkState();
+}
+
 async function loadExplorer() {
   const request = ++explorerRequest;
+  clearExplorer('Загрузка…');
   let d;
-  try { d = await getJson(`/api/analytics/findings?limit=${EX.limit}&offset=${EX.offset}&` + qs({text: EX.text, bad: EX.bad})); }
+  try {
+    d = await getJson(`/api/analytics/findings?limit=${EX.limit}&offset=${EX.offset}&` + qs({text: EX.text, bad: EX.bad}));
+    if (!Array.isArray(d.rows) || !Number.isInteger(d.total) || d.total < 0) throw Error();
+  }
   catch (e) {
     if (request !== explorerRequest) return;
-    EX.rows = [];
-    $('#ex-table tbody').replaceChildren();
-    $('#ex-count').textContent = 'Не удалось получить замечания';
-    $('#ex-page').textContent = '';
-    $('#ex-prev').disabled = $('#ex-next').disabled = true;
-    $('#ex-all').checked = false;
-    bulkState();
+    clearExplorer('Не удалось получить замечания');
     return;
   }
   if (request !== explorerRequest) return;
+  // После групповой отметки последняя страница может исчезнуть из выборки.
+  if (!d.total) EX.offset = 0;
+  else if (EX.offset >= d.total) {
+    EX.offset = Math.floor((d.total - 1) / EX.limit) * EX.limit;
+    return loadExplorer();
+  }
   EX.rows = d.rows;
   const tb = $('#ex-table tbody');
   tb.innerHTML = d.rows.map((r, i) => `<tr class="${r.status}"><td><input type="checkbox" data-i="${i}" ${r.locked ? 'disabled' : ''}></td>`
@@ -699,24 +724,29 @@ async function loadExplorer() {
   const to = Math.min(d.total, EX.offset + EX.limit);
   $('#ex-count').textContent = `найдено: ${nf(d.total, 0)}` + (EX.bad ? ` · ошибка «${EX.bad}»` : '');
   $('#ex-sub').innerHTML = EX.bad ? `только «${esc(EX.bad)}» · <a href="#" id="ex-clear">показать все</a>` : 'все замечания с учетом фильтров';
-  const c = $('#ex-clear'); if (c) c.onclick = e => { e.preventDefault(); EX.bad = ''; loadExplorer(); };
+  const c = $('#ex-clear'); if (c) c.onclick = e => { e.preventDefault(); EX.bad = ''; EX.offset = 0; loadExplorer(); };
   $('#ex-page').textContent = d.total ? `${EX.offset + 1}–${to} из ${nf(d.total, 0)}` : '';
   $('#ex-prev').disabled = EX.offset <= 0; $('#ex-next').disabled = to >= d.total;
-  $('#ex-all').checked = false; bulkState();
+  bulkState();
 }
 
 function bulkState() {
-  const n = $$('#ex-table tbody input:checked').length;
+  const inputs = $$('#ex-table tbody input:enabled'), all = $('#ex-all');
+  const n = inputs.filter(c => c.checked).length;
+  all.disabled = !inputs.length;
+  all.checked = n > 0 && n === inputs.length;
+  all.indeterminate = n > 0 && n < inputs.length;
   $$('[data-bulk]').forEach(b => { b.disabled = !n; });
 }
 
 async function bulk(status) {
-  const items = $$('#ex-table tbody input:checked').map(c => {
+  const items = $$('#ex-table tbody input:enabled:checked').map(c => {
     const {job, id, generation, revision} = EX.rows[c.dataset.i];
     return {job, id, generation, revision};
   });
   if (!items.length) return;
   if (!confirm(`Отметить выбранные замечания (${items.length}) как «${STATUS[status].l}» и пересобрать отчеты затронутых документов?`)) return;
+  clearExplorer('Сохранение…');
   loadingState(true);
   try { await postJson('/api/analytics/bulk', {items, status}); } catch (e) { alert(e.message); }
   loadAnalytics();

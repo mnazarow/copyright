@@ -70,9 +70,33 @@ chk("внешний контур убран, внутренние границы
 chk("число строк = число замечаний + шапка", len(t.rows) == len(F) + 1, f"{len(t.rows)} против {len(F) + 1}")
 
 
-def runs(cell, color):
-    return [r.text for p in cell.paragraphs for r in p.runs
-            if r.font.color and r.font.color.rgb and str(r.font.color.rgb) == color and r.bold]
+def highlighted(cell, color):
+    """Позиции выделенных символов, независимо от разбиения на фрагменты Word."""
+    positions, offset = [], 0
+    for p in cell.paragraphs:
+        for r in p.runs:
+            end = offset + len(r.text)
+            if r.bold and str(r.font.color.rgb) == color:
+                positions.extend(range(offset, end))
+            offset = end
+        offset += 1
+    return positions
+
+
+def expected_positions(text, marker):
+    positions, offset = [], 0
+    for part in (str(marker or "").replace("\r", "\n").strip().split(" … ")):
+        part = part.strip()
+        if part in {"—", "-", "–", ""}:
+            continue
+        start = text.find(part, offset)
+        if start < 0:
+            start = text.find(part)
+            if start < 0:
+                return None
+        offset = start + len(part)
+        positions.extend(range(start, offset))
+    return sorted(positions)
 
 
 no_page, no_red, no_green, no_note = [], [], [], []
@@ -82,12 +106,13 @@ for i, row in enumerate(t.rows[1:], 1):
     author = c[2].text.strip() == "Требует проверки автором"
     if not re.search(r"стр\.\s*\d+.+\S", c[1].text):
         no_page.append(i)
-    if not author and not runs(c[3], "C00000"):
+    red, green = highlighted(c[3], "C00000"), highlighted(c[4], "008000")
+    if not author and not red:
         no_red.append(i)
     if c[4].text.strip() in {"—", "-", "–", ""}:
         if not author:
             no_green.append(i)
-    elif not runs(c[4], "008000"):
+    elif not green:
         no_green.append(i)
     if not c[5].text.strip():
         no_note.append(i)
@@ -105,17 +130,16 @@ for i, row in enumerate(t.rows[1:], 1):
     # (там меняется только пробел — это неразрывный пробел, отметить нечем, кроме пометки в пояснении)
     if c[4].text.strip() == c[3].text.strip() and "неразрывн" not in c[5].text.lower():
         same.append(i)
-    # Сверяем выдачу с исходными цитатами, включая текст вне подсветки.
+    # Сверяем все поля с исходными данными, включая текст вне подсветки.
     f = F[i - 1] if i - 1 < len(F) else {}
-    for key, col in (("src", c[3].text), ("fix", c[4].text)):
-        if col != str(f.get(key, "")).replace("\r", "\n"):
-            notfound.append((i, "текст ячейки не совпадает с " + key))
-    for key, col in (("bad", c[3].text), ("good", c[4].text)):
-        mk = str(f.get(key, ""))
-        if mk and mk not in {"—", "-", "–"}:
-            for part in [x.strip() for x in mk.split(" … ") if x.strip()]:
-                if part not in col:
-                    notfound.append((i, part[:25]))
+    expected = [str(i), f'стр. {f.get("page")}, {f.get("clause")}',
+                *(str(f.get(key, "")) for key in ("type", "src", "fix", "note"))]
+    for name, cell, value in zip(COLS, c, expected):
+        if cell.text != value.replace("\r", "\n"):
+            notfound.append((i, "текст ячейки " + name))
+    for key, text, actual in (("bad", c[3].text, red), ("good", c[4].text, green)):
+        if actual != expected_positions(text, f.get(key)):
+            notfound.append((i, "подсветка " + key))
 chk("в каждой строке номер страницы и пункт", not no_page, f"без адреса: {no_page}")
 chk("ошибка выделена красным #C00000", not no_red, f"не выделено: {no_red}")
 chk("исправление выделено зеленым #008000 («—» только у «Требует проверки автором»)", not no_green, f"{no_green}")
@@ -137,14 +161,18 @@ chk("«Как правильно» — только текст для встав
     f"комментарий в строках {comment}")
 chk("«Как правильно» не повторяет оригинал (кроме неразрывного пробела)", not same,
     f"повторяют оригинал: {same}")
-chk("все маркеры выделения найдены в своих цитатах", not notfound, f"не найдено: {notfound[:8]}")
+chk("строки совпадают с данными, маркеры выделения на своих местах в цитатах", not notfound,
+    f"расхождения: {notfound[:8]}")
 
 paras = list(d.paragraphs)
+meta = DATA["document"]
+expected_paras = ["Отчет о корректорской вычитке", *meta["header_lines"], meta["totals"], "Итог", meta["summary"]]
+same_meta = [p.text for p in paras] == [s.replace("\r", "\n") for s in expected_paras]
 idx = next((i for i, x in enumerate(paras) if x.text.strip() == "Итог"), None)
 if idx is not None:
     after = [x.text for x in paras[idx + 1:] if x.text.strip()]
-    chk("итог без рекомендаций и советов",
-        bool(after) and not any(BAN_SUMMARY.search(a) for a in after), "")
+    chk("шапка и итог соответствуют данным, итог без рекомендаций и советов",
+        same_meta and bool(after) and not any(BAN_SUMMARY.search(a) for a in after), "")
 else:
     chk("итог без рекомендаций и советов", False, "не найден заголовок «Итог»")
 
@@ -173,16 +201,15 @@ else:
 
 cand_missing = []
 if dump is not None:
-    hay = re.sub(r"[\s\u00a0]+", "", " ".join(f["src"] for f in F) + " " +
-                 " ".join(str(r.get("text", "")) for r in REJ))
+    hay = re.sub(r"[\s\u00a0]+", "", "\0".join([f["src"] for f in F] +
+                 [str(r.get("text", "")) for r in REJ])).translate(YO)
     cands = set(dump.get("mixed_alphabet_tokens", {}).keys())
     cands |= {r["text"] for r in dump.get("number_unit_no_gap", [])}
     cands |= {r["text"] for r in dump.get("cyrillic_times_sign", [])}
     cands |= {r["text"] for r in dump.get("latin_single_letters", [])}
     cands |= {" ".join(r["tail"].split()[-2:]) for r in dump.get("dangling_prepositions", [])}
-    hay = hay.replace("\u0451", "\u0435")
     for c in sorted(cands):
-        if re.sub(r"[\s\u00a0]+", "", c).replace("\u0451", "\u0435") not in hay:
+        if re.sub(r"[\s\u00a0]+", "", c).translate(YO) not in hay:
             cand_missing.append(c)
     # Категории п. 3.4.2 и другие явные пропуски указываются в результате и в шапке.
     cats = {k: v for k, v in dump.get("typography", {}).items() if v}

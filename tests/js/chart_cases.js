@@ -32,6 +32,8 @@ async function cards() {
   eq(seqInk(1,0),'#fff');
   eq(seqInk(1,3),'#0b1019');
   eq(toCsv(['a','b'],[[null,undefined],['x\ry','a"b']]),'\ufeffa;b\r\n;\r\n"x\ry";"a""b"');
+  eq(toCsv(['текст','число'],[['=A1',-5],['\x01+12','@a'],['\t7','📚']]),
+    "\ufeffтекст;число\r\n'=A1;-5\r\n'+12;'@a\r\n'\t7;📚");
   eq(markLatin(null,'latin'),'');
   check(markLatin('oоo','mixed').includes('кириллическая'));
   check(markLatin('ОoО','mixed').includes('латинская'));
@@ -167,7 +169,7 @@ async function analytics() {
   const row = {id:1, job:7,revision:4,generation:1, status:'new', type:'Орфография',rule:'mixed',bad:'кoт',good:'кот',systemic:5,edited:true};
   const findings = {rows:[row,{...row,id:2,type:'Другое',locked:true,systemic:0,edited:false}],total:51};
   const ok = value => ({ok:true,json:async()=>value});
-  const success = async url => ok(url.includes('/findings') ? findings : d);
+  const success = async (url, opts) => ok(opts.method === 'POST' ? {ok:true} : url.includes('/findings') ? findings : d);
   offline();
   await initAnalytics();
   await settle();
@@ -192,7 +194,10 @@ async function analytics() {
   await bulk('rejected');
   await settle();
   check(notices.includes('занято'));
+  check($('#ex-all').disabled && $('[data-bulk]').disabled && !EX.rows.length);
   reply = success;
+  await loadAnalytics();
+  await settle();
   $('#ex-next').click();
   await settle();
   eq($('#ex-page').textContent,'51–51 из 51');
@@ -204,11 +209,19 @@ async function analytics() {
   $('[data-show]').click();
   await settle();
   check($('#ex-count').textContent.includes('ошипка'));
+  $('#ex-next').click();
+  await settle();
   $('#ex-clear').click();
   await settle();
   eq(EX.bad,'');
+  eq(EX.offset,0);
+  EX.offset = 100;
+  await loadExplorer();
+  eq(EX.offset,50);
+  check(requests.at(-1).url.includes('offset=50'));
   respond({rows:[],total:0});
   await loadExplorer();
+  eq(EX.offset,0);
   check($('#ex-table').textContent.includes('Замечаний нет'));
   const callback = id => CH[id].chart.options.plugins.tooltip.callbacks;
   eq(callback('systemic').afterLabel({dataIndex:0}),'');
@@ -271,7 +284,7 @@ async function analytics() {
   respond({detail:'отказ'},400);
   await buttons[0].onclick();
   check(notices.at(-1).includes('отказ'));
-  respond({});
+  respond({ok:true});
   for (const b of buttons) { await b.onclick(); check(b.disabled); }
   check(!canGloss({bad:'Слово',good:'слово'}) && !canGloss({bad:'фраза.',good:'тест'}));
   confirmed = false;
@@ -281,9 +294,14 @@ async function analytics() {
   respond(undefined,502);
   await gloss.onclick();
   eq(notices.at(-1),'HTTP-502');
+  for (const data of [undefined,null,{ok:false,error:'отказ'}]) {
+    respond(data);
+    await gloss.onclick();
+    check(!gloss.disabled && !gloss.textContent.includes('Уже есть'));
+  }
   for (const added of [false,true]) {
     renderRecurring(d.recurring);
-    respond({added});
+    respond({ok:true,added});
     await $('[data-gl]').onclick();
     eq($('[data-gl]').textContent,added ? 'Добавлено ✓' : 'Уже есть');
   }
@@ -308,11 +326,34 @@ async function analytics() {
       eq(EX.rows.length,2);
     }
   }
-  $('#ex-all').click();
-  offline();
+  // Независимый поиск уже вернул актуальные строки, пока загружалась сводка.
+  let failSummary;
+  reply = () => new Promise((resolve,reject) => { failSummary = reject; });
+  const pending = loadAnalytics();
+  reply = success;
   await loadExplorer();
-  check($('[data-bulk]').disabled && $('#ex-count').textContent.includes('Не удалось'));
-  eq(EX.rows.length,0);
+  failSummary(Error('timeout'));
+  await pending;
+  eq(EX.rows.length,2);
+  for (const fn of [loadExplorer, loadAnalytics]) {
+    respond({rows:[...findings.rows,{...row,id:3}],total:3});
+    await loadExplorer();
+    $('#ex-all').click();
+    eq($$('#ex-table input:checked').length,2);
+    $('#ex-table input').click();
+    check($('#ex-all').indeterminate && !$('#ex-all').checked);
+    offline();
+    const refresh = fn();
+    check($('[data-bulk]').disabled && !$('#ex-all').indeterminate);
+    await refresh;
+    check($('#ex-count').textContent.includes('Не удалось'));
+    eq(EX.rows.length,0);
+  }
+  for (const invalid of [null,{}, {rows:[],total:-1}]) {
+    respond(invalid);
+    await loadExplorer();
+    check($('#ex-all').disabled && $('#ex-count').textContent.includes('Не удалось'));
+  }
 }
 analytics.setup = dashboard;
 

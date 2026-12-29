@@ -88,6 +88,7 @@
               <button type="button" class="toggle">Подробнее ▾</button>
             </div>
             <div class="ctl">
+            {% if s.type != 'secret' %}<input type="hidden" name="h__{{ s.key }}" value="{{ texthash(initial[s.key]) }}">{% endif %}
             {% if s.type == 'bool' %}
               <label class="switch"><input type="checkbox" name="{{ s.key }}" {{ 'checked' if val }}><span></span></label>
             {% elif s.type in ('int','float') %}
@@ -107,8 +108,7 @@
             {% endif %}
             </div>
           </div>
-          {% if s.type == 'text' %}<textarea name="{{ s.key }}" rows="{{ [4, (val or '').count('\n') + 2]|max }}">{{ val }}</textarea>
-            <input type="hidden" name="h__{{ s.key }}" value="{{ texthash(val) }}">{% endif %}
+          {% if s.type == 'text' %}<textarea name="{{ s.key }}" rows="{{ [4, (val or '').count('\n') + 2]|max }}">{{ val }}</textarea>{% endif %}
           <div class="more">
             <h4>Что делает</h4><p>{{ s.description }}</p>
             <h4>Рекомендация</h4><p>{{ s.recommendation }}</p>

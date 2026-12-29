@@ -148,7 +148,10 @@ class Coverage:
     (на 1000-страничном каталоге прежняя проверка занимала десятки минут)."""
 
     def __init__(self, findings, rejected):
-        self.base = norm(" ".join(f["src"] for f in findings) + " " + " ".join(str(r.get("text", "")) for r in rejected))
+        # Пробелы исчезают при нормализации. Разделитель не дает склеить конец
+        # одной цитаты с началом следующей в ложное совпадение с кандидатом.
+        self.base = "\0".join([norm(f["src"]) for f in findings] +
+                              [norm(str(r.get("text", ""))) for r in rejected])
         self.big, self.tail = "", []
 
     def has(self, token):
@@ -158,7 +161,7 @@ class Coverage:
     def add(self, text):
         self.tail.append(norm(text))
         if len(self.tail) >= 400:
-            self.big += "".join(self.tail)
+            self.big += "\0".join(self.tail) + "\0"
             self.tail = []
 
 

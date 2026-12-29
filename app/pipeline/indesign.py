@@ -146,7 +146,9 @@ function kHasMarker(t, marker) {
   try {
     var prefix = t.parentStory.characters.itemByRange(Math.max(0, t.index - marker.length - 16), t.index - 1).contents;
     if (typeof prefix !== "string") { prefix = prefix.join(""); }
-    return prefix.replace(/\s+$/, "").slice(-marker.length) === marker;
+    // «11.» и «См. пункт 1.» не указывают на первый пункт списка.
+    prefix = prefix.split(/[\r\n]/).pop().replace(/^\s+|\s+$/g, "");
+    return prefix === marker || (marker.length === 1 && prefix.slice(-2) === " " + marker);
   } catch (e) { return false; }
 }
 
@@ -168,12 +170,16 @@ function kSigns(doc) {
       if (!hit.index) { continue; }
       try {
         chars = hit.parentStory.characters;
-        raw = chars.itemByRange(Math.max(0, hit.index - span), hit.index).contents;
+        // Смотрим и за знак: точка может оказаться внутри номера, домена или многоточия.
+        var follows = hit.index + 1 < chars.length;
+        raw = chars.itemByRange(Math.max(0, hit.index - span), follows ? hit.index + 1 : hit.index).contents;
         if (typeof raw !== "string") { raw = raw.join(""); }
+        var boundary = !follows || /\s$/.test(raw);
+        if (follows) { raw = raw.slice(0, -1); }
         // Ссылка «См. раздел 1. ...» не является началом нумерованного пункта.
         raw = raw.replace(/[\r\n](?=\s*(?:\d{1,3}|[А-Яа-яЁё])[.)]\s)/g, " | ");
         prefix = kListText(raw).slice(0, -1);
-        signs.push({hit: hit, completed: j === 1, prefix: prefix,
+        signs.push({hit: hit, completed: j === 1, prefix: prefix, boundary: boundary,
                     compact: raw.indexOf("\u202f") < 0 ? "" : kListText(raw.replace(/\u202f/g, "")).slice(0, -1)});
       } catch (e) { return null; }
     }
@@ -189,6 +195,7 @@ function kPoint(signs, it) {
   for (var i = 0; i < signs.length; i++) {
     var s = signs[i], prefix = s.prefix.slice(-stem.length) === stem ? s.prefix : s.compact;
     if (it.marker && s.prefix.indexOf(it.marker) >= 0) { hasMarker = true; }
+    if (!s.boundary) { continue; }
     // Вместе со знаком мог измениться пробел у единицы измерения: «5л.» → «5 л;».
     // Учитываем только как запрет повторной замены, не как адрес новой правки.
     if (s.completed && s.prefix.replace(/ /g, "").slice(-joined.length) === joined) { completed = true; }
@@ -220,7 +227,7 @@ function kTarget(doc, it) {
   if (!matches.length) { return null; }
   for (i = 0; i < matches.length; i++) {
     var t = matches[i];
-    if (matches.length > 1 && !kHasMarker(t, it.marker)) { continue; }
+    if ((matches.length > 1 || (it.point && it.marker)) && !kHasMarker(t, it.marker)) { continue; }
     if (q || String(t.contents) !== it.quote) { return "ambiguous"; }
     q = t;
   }
@@ -301,23 +308,26 @@ function kRun(opt) {
   }
 
   // При реальном пересечении замен все операции обеих строк требуют ручной проверки.
-  pending.sort(function (a, b) { return b.start - a.start; });
+  // Идем слева направо и храним самый дальний правый край каждой истории.
+  // В одну длинную замену могут попасть несколько непересекающихся коротких.
+  pending.sort(function (a, b) { return a.start - b.start; });
   var j, rec, edge;
   for (i = 0; i < pending.length; i++) {
     rec = pending[i];
     for (j = 0; j < edges.length; j++) {
       edge = edges[j];
       if (!kSameStory(edge.story, rec.story)) { continue; }
-      if (rec.start + rec.it.bad.length > edge.start) {
+      if (rec.start < edge.start + edge.it.bad.length) {
         blocked[edge.it.n] = true;
         blocked[rec.it.n] = true;
+        if (rec.start + rec.it.bad.length < edge.start + edge.it.bad.length) { rec = edge; }
       }
       break;
     }
     edges[j] = rec;
   }
   // Справа налево: до каждого адреса остается столько же символов, сколько в оригинале.
-  for (i = 0; i < pending.length; i++) {
+  for (i = pending.length - 1; i >= 0; i--) {
     rec = pending[i]; it = rec.it; head = rec.head; t = rec.range;
     if (!blocked[it.n]) {
       try {

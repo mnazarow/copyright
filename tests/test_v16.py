@@ -419,6 +419,8 @@ def test_retention_and_stuck_uploads(admin, tmp_path):
         core.update_job(jid, wf_state="signed")
         assert jid in [j["id"] for j in core.expired_jobs(core.load_settings())]
     finally:
+        # Временный статус без подписи не должен попасть в копии следующих тестов.
+        core.update_job(jid, wf_state="")
         set_st(retention_days=0, workflow_enabled=False)
     with core.db() as c:
         c.execute("INSERT INTO jobs(name, status, created) VALUES('обрыв', 'uploading', '2026-01-01')")

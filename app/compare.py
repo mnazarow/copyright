@@ -5,6 +5,7 @@
   «осталось»          — такое же замечание есть в новой версии (то же правило, та же ошибка и исправление)
                         или ошибочный фрагмент по-прежнему есть в тексте;
   «нет в отчете»      — замечания нет, но фрагмент в тексте остался (правило выключено или замечание отклонено).
+  «не проверено»      — страницу новой версии не удалось прочитать.
 Замечания новой версии без пары в старой — «новые». Отклоненные корректором (✕) замечания не учитываются.
 """
 import difflib
@@ -13,6 +14,7 @@ import re
 
 from . import analytics, batch, core, reports
 from .pipeline.common import PairCache, norm, safe_dpi
+from .pipeline.preflight import has_text
 
 SKIP_RULES = ("batch", "candidate")
 
@@ -21,14 +23,16 @@ def page_texts(jid, *, headers=True):
     """Без текста обеих версий нельзя объявлять ошибки исправленными."""
     try:
         dump = batch.load_dump(jid)
-    except (OSError, ValueError):
+        pages = []
+        for pg in (dump or {}).get("lines", []):
+            # Даже после OCR на странице иногда остается только номер.
+            page = dict(pg, ocr=False)
+            if not headers:
+                page.update(head=[], foot=[])
+            text = page.get("head", []) + [ln["text"] for ln in page["lines"]] + page.get("foot", [])
+            pages.append(" ".join(text) if has_text(page) else "")
+    except (OSError, ValueError, TypeError):
         return []
-    pages = []
-    for pg in (dump or {}).get("lines", []):
-        text = [ln["text"] for ln in pg["lines"]]
-        if headers:
-            text = pg.get("head", []) + text + pg.get("foot", [])
-        pages.append(" ".join(text))
     return pages if any(line.strip() for line in pages) else []
 
 
@@ -42,6 +46,8 @@ def still_there(f, raw, normed, flat=None):
     bad = f.get("bad") or ""
     good = f.get("good") or ""
     nb = norm(bad).lower()
+    if f.get("rule") == "list_end":
+        return _fragment(f) in normed and bool(nb)
     exact = (f.get("rule") in SPACE_RULES or f.get("rule") in ("latin", "mixed", "brand", "quotes")
              or (good not in ("", "—") and nb == norm(good).lower()))
     if f.get("rule") == "dspace":
@@ -53,8 +59,14 @@ def still_there(f, raw, normed, flat=None):
     return len(nb) >= 3 and nb in normed
 
 
+def _fragment(f):
+    # «открыть подачу воды» и «закрыть подачу воды» имеют одинаковую подсветку.
+    quote = f.get("src") if f.get("rule") == "list_end" else None
+    return norm(quote or f.get("bad")).lower()
+
+
 def key(f):
-    return (f.get("rule") or "", norm(f.get("bad")).lower(), norm(f.get("good")).lower())
+    return (f.get("rule") or "", _fragment(f), norm(f.get("good")).lower())
 
 
 _cache = PairCache()
@@ -99,10 +111,10 @@ def _compare(a, b, ja, jb):
     text_b = norm(raw_b).lower()
     flat_b = re.sub(r"[ \t]+", " ", raw_b)
     used = set()
-    fixed, remain, hidden = [], [], []
+    fixed, remain, hidden, unverified = [], [], [], []
     # три прохода: точная пара (правило, ошибка, исправление) → (правило, ошибка) → только ошибка:
     # ИИ и LanguageTool от запуска к запуску формулируют исправление по-разному
-    keys = (key, lambda f: (f.get("rule") or "", norm(f.get("bad")).lower()), lambda f: norm(f.get("bad")).lower())
+    keys = (key, lambda f: (f.get("rule") or "", _fragment(f)), _fragment)
     pending = list(fa)
     for kf in keys:
         idx = {}
@@ -120,7 +132,9 @@ def _compare(a, b, ja, jb):
                 rest.append(f)
         pending = rest
     for f in pending:
-        if still_there(f, raw_b, text_b, flat_b):
+        if 1 <= f["page"] <= len(tb) and not tb[f["page"] - 1].strip():
+            unverified.append({"old": f})
+        elif still_there(f, raw_b, text_b, flat_b):
             hidden.append({"old": f})
         else:
             fixed.append({"old": f})
@@ -139,7 +153,7 @@ def _compare(a, b, ja, jb):
     return {
         "a": dict(ja, settings=None, pages=sa.get("pages"), density=da, count=len(fa)),
         "b": dict(jb, settings=None, pages=sb.get("pages"), density=db, count=len(fb)),
-        "fixed": fixed, "remain": remain, "hidden": hidden, "new": new,
+        "fixed": fixed, "remain": remain, "hidden": hidden, "new": new, "unverified": unverified,
         "fixed_pct": round(100.0 * len(fixed) / len(fa), 1) if fa else None,
         "density_change": round(100.0 * (db - da) / da, 1) if da else None,
         "changed_pages": changed,
@@ -181,6 +195,9 @@ def rows_csv(res):
     for r in res["hidden"]:
         f = r["old"]
         out.append(["нет в отчете, фрагмент остался", f["page"], "", f["type"], f["bad"], f["good"], f["note"]])
+    for r in res["unverified"]:
+        f = r["old"]
+        out.append(["не проверено, страница не прочитана", f["page"], "", f["type"], f["bad"], f["good"], f["note"]])
     for f in res["new"]:
         out.append(["новое", "", f["page"], f["type"], f["bad"], f["good"], f["note"]])
     return out
