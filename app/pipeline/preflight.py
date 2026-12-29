@@ -181,6 +181,21 @@ def _solid_marker(page, span):
     return min(w, h) >= 4 and .75 <= w / h <= 1.35 and len(points) >= .70 * w * h
 
 
+def _mark_logo_rows(lines):
+    """В ряду разнесённых логотипов OCR часто неверно определяет регистр отдельных букв."""
+    groups = {}
+    for row in lines:
+        groups.setdefault((row["block"], row["y"]), []).append(row)
+    for cells in groups.values():
+        if len(cells) < 3 or any(len(r["text"].split()) > 2 or re.search(r"\d", r["text"]) for r in cells):
+            continue
+        cells.sort(key=lambda r: r["x"])
+        if all(b["x"] - cells[i - 1]["right"] >= min(cells[i - 1]["height"], b["height"])
+               for i, b in enumerate(cells) if i):
+            for row in cells:
+                row["ocr_logo_row"] = True
+
+
 def _ocr_pages(doc, pages, dump, log):
     done, skipped, failed = [], [], []
     by_page = {p["pdf_page"]: p for p in dump["lines"]}
@@ -227,6 +242,7 @@ def _ocr_pages(doc, pages, dump, log):
             log(f"OCR: на стр. {pno} читаемый текст не найден")
             skipped.append(pno)
             continue
+        _mark_logo_rows(lines)
         # Сохраняем исходное написание заголовков. Колонтитулы уже есть в head и foot.
         if p["lines"]:
             lines = sorted([*p["lines"], *lines], key=lambda r: r["y"])

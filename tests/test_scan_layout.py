@@ -8,7 +8,8 @@ from test_layout import _run_layout, check
 from test_pipeline_regressions import _process, _rules
 
 from app import core, workflow
-from app.pipeline import edits, preflight
+from app.pipeline import autofix, edits, preflight
+from app.pipeline.common import PageIndex
 from app.pipeline.scripts.scan import large_image
 
 
@@ -84,6 +85,22 @@ def test_measurements_at_list_end_and_abbreviations(tmp_path):
     findings, _ = _run_layout(tmp_path, [rows])
     assert [f["fix"] for f in findings if f["rule"] == "list_end"] == [t[:-1] + ";" for t in items[:-1]]
     assert not check("▪ Выдать 5 шт.", "▪ Материалы см.", "▪ Табл.", "▪ Закрыть клапан.")
+
+
+@pytest.mark.parametrize("native,text,third,gap,expected", [
+    (False, "AQuASTRONG", "wilo", 24, False),
+    (True, "AQuASTRONG", "wilo", 24, True),
+    (False, "Насос AQuASTRONG", "wilo", 24, True),
+    (False, "AQuASTRONG", "230 В", 24, True),
+    (False, "AQuASTRONG", "wilo", 4, True),
+])
+def test_case_in_ocr_logos(native, text, third, gap, expected):
+    rows = [{"block": 1, "x": x, "right": x + 68, "height": 20, "y": 98.6, "text": s}
+            for x, s in [(28, text), (96 + gap, "РИЛАН"), (214, third)]]
+    if not native:
+        preflight._mark_logo_rows(rows)
+    idx = PageIndex({"lines": [{"pdf_page": 1, "ocr": not native, "lines": rows}]})
+    assert bool(autofix.house(idx, {"brand_case": "AQUASTRONG"})) is expected
 
 
 @pytest.mark.parametrize("a,b", [("ТУ РФ", "27.51.25-010-5615385-2018"), ("ТУ", "РФ 27.51.25-010-5615385-2018")])

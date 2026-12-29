@@ -411,6 +411,8 @@ def house(idx, st):
             text = row["text"]
             if text.upper() == text and len(text) > 12:       # заголовок прописными — не отмечаем
                 continue
+            if row.get("ocr_logo_row") and rx.fullmatch(text.strip()):
+                continue
             for m in rx.finditer(text):
                 if m.group(0) != brand:
                     H.append(hit("brand", page, text, m.group(0), brand, "Единообразие",
