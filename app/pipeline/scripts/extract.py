@@ -10,6 +10,7 @@ import sys
 import unicodedata
 
 import pymupdf
+from scan import large_image
 from toc import toc_match
 
 ARGS = [a for a in sys.argv[1:]]
@@ -147,8 +148,8 @@ PROGRESS = bool(os.environ.get("KORREKTOR_PROGRESS"))      # ход разбор
 for pno, page in enumerate(doc, 1):
     if PROGRESS:
         print(f"@progress {pno}/{doc.page_count}", file=sys.stderr, flush=True)
-    h, w = page.rect.height, page.rect.width
     d = page.get_text("rawdict")
+    h, w = d["height"], d["width"]  # координаты блоков до поворота страницы
     for _b in d["blocks"]:                             # rawdict: текст span собирается из символов
         for _l in _b.get("lines", []):
             for _s in _l["spans"]:
@@ -179,8 +180,7 @@ for pno, page in enumerate(doc, 1):
         m = CLAUSE.match(ln["text"])
         if m: clause = m.group(1); break
     # Признак доступен и при отключенной проверке файла перед печатью.
-    big_image = any(pymupdf.Rect(b["bbox"]).get_area() > .6 * w * h
-                    for b in d["blocks"] if b.get("type") == 1)
+    big_image = large_image((b["bbox"] for b in d["blocks"] if b.get("type") == 1), w, h)
     pages.append({"pdf_page": pno, "page": pno, "printed": printed, "clause_from": clause,
                   "big_image": big_image,
                   "head": head, "foot": foot, "lines": lines, "page_height": h,

@@ -12,6 +12,7 @@ import tarfile
 from pathlib import Path
 
 import pytest
+from docx import Document
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -180,10 +181,8 @@ else exit 1; fi
 @pytest.mark.parametrize("fail", ["snapshot", "report", "inactive", "runtime", ""])
 def test_update_verifies_stopped_snapshot_before_rotation(tmp_path, source, fail):
     """Настоящие SQLite, tar и проверка новой версии. Служба и подготовка venv имитируются."""
-    for module in ("__init__", "backup", "core", "settings_schema", "crypt", "pipeline/__init__",
-                   "pipeline/common", "pipeline/office"):
-        rel = f"app/{module}.py"
-        put(source / rel, (ROOT / rel).read_text())
+    for module in (ROOT / "app").rglob("*.py"):
+        put(source / module.relative_to(ROOT), module.read_text())
     prefix = tmp_path / "opt/korrektor"
     data = tmp_path / "custom data"
     dest = tmp_path / "var/backups/korrektor"
@@ -198,7 +197,9 @@ def test_update_verifies_stopped_snapshot_before_rotation(tmp_path, source, fail
     put(data / "jobs/1/pages/1.png", "skip")
     put(data / "jobs/1/state.json", '{"findings":[]}')
     if fail not in ("report", "inactive"):
-        put(data / "jobs/1/exports/report.docx", "report")
+        exports = data / "jobs/1/exports"
+        exports.mkdir()
+        Document().save(exports / "report.docx")
     db = sqlite3.connect(data / "korrektor.db")
     with db:
         db.execute("PRAGMA journal_mode=WAL")

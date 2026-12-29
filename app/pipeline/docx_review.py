@@ -8,8 +8,10 @@
 """
 import copy
 import datetime as dt
+import re
 from collections import defaultdict
 from difflib import SequenceMatcher
+from itertools import count
 
 from docx import Document
 from docx.oxml import OxmlElement
@@ -50,6 +52,7 @@ def _runs(p):
 
 
 SIMPLE_CHILDREN = {qn("w:rPr"), W_T}
+INLINE_CHILDREN = SIMPLE_CHILDREN | {qn("w:br"), qn("w:cr"), qn("w:tab"), qn("w:softHyphen"), qn("w:noBreakHyphen")}
 TEXT_NODES = {W_R, FIELD, qn("w:ins"), qn("w:del"), qn("w:moveFrom"), qn("w:moveTo")}
 
 
@@ -111,6 +114,23 @@ def _split(r, offset):
     return right
 
 
+def _parts(r):
+    """Для w:t + w:br + w:t выделяем текстовые части, оставляя разрыв и оформление в документе."""
+    props = r.find(qn("w:rPr"))
+    parts = [k for k in r if k is not props]
+    if (r.tag == W_R and len(parts) > 1 and any(k.tag == W_T for k in parts)
+            and all(k.tag in INLINE_CHILDREN for k in parts)):
+        for k in parts[:-1]:
+            piece = OxmlElement("w:r")
+            piece.attrib.update(r.attrib)
+            if props is not None:
+                piece.append(copy.deepcopy(props))
+            piece.append(k)
+            r.addprevious(piece)
+            yield piece
+    yield r
+
+
 def _isolate(p, start, end, protected, comment=False):
     """Фрагменты абзаца, точно покрывающие символы [start, end). None — если текст разбит неудобно (поля и т. п.)."""
     pos = 0
@@ -130,14 +150,21 @@ def _isolate(p, start, end, protected, comment=False):
             continue
         if not n:
             continue
-        if not _simple(r):
-            return None                                # ошибка задевает табуляцию, рисунок и т. п. — не правим
-        if a < start:
-            r = _split(r, start - a)
-            a = start
-        if b > end:
-            _split(r, end - a)
-        out.append(r)
+        for part in _parts(r):
+            left, a = a, a + len(_text(part))
+            if a <= start or left >= end:
+                continue
+            if not _simple(part):
+                if comment and part.tag == W_R:
+                    out.append(part)
+                    continue
+                return None
+            if left < start:
+                part = _split(part, start - left)
+                left = start
+            if a > end:
+                _split(part, end - left)
+            out.append(part)
     if comment and out:
         # Маркеры примечания оставляем снаружи поля, не вмешиваясь в его инструкцию и результат.
         first, last = out[0], out[-1]
@@ -180,11 +207,70 @@ def _find(texts, quote, marker=""):
     return (*first, unique) if first else None
 
 
-def _targets(texts, protected, f):
+_INVISIBLE = str.maketrans("", "", "\u00ad\u200b\u2060\ufeff")
+
+
+def _list_text(text):
+    return " ".join(text.translate(_INVISIBLE).split())
+
+
+def _signs(texts):
+    """Сохраняем позиции точек исходника. PDF может склеить пробелы и удалить мягкий перенос."""
+    for p, text in texts:
+        if "." not in text and ";" not in text:
+            continue
+        variants = [text]
+        if "\u202f" in text:
+            variants.append(text.replace("\u202f", ""))
+        positions = [m.start() for m in re.finditer("[.;]", text)]
+        for variant in variants:
+            normalized = _list_text(variant)
+            for pos, m in zip(positions, re.finditer("[.;]", normalized)):
+                yield p, pos, normalized, m.start()
+
+
+def _point_target(signs, quote, marker):
+    stem = _list_text(quote)[:-1]
+    if not stem:
+        return None
+    marked, plain, completed = {}, {}, False
+    truncated = len(stem.split()) >= 10  # layout._ending оставляет последние десять слов.
+    for p, pos, text, end in signs:
+        if not text.endswith(stem, 0, end):
+            continue
+        prefix = text[:end - len(stem)]
+        before = prefix.rstrip()
+        explicit = marker and (before == marker or before.endswith(" " + marker))
+        if not explicit and prefix and not prefix.endswith(" "):
+            continue  # цитата оказалась концом другого слова
+        if truncated and marker and before.startswith(marker + " "):
+            explicit = True
+        if text[end] == ";":
+            completed = True
+            continue
+        target = marked if explicit else plain
+        target[p._p, pos] = p, pos
+    # Остальная часть уже исправленного пункта также могла измениться (например, «20л» → «20 л»).
+    # Для автоматической нумерации маркера в тексте документа может вообще не быть.
+    if not marked and (completed or (marker and any(marker in text for _, _, text, _ in signs))):
+        return None
+    choices = marked or plain
+    if choices:
+        return (*next(iter(choices.values())), len(choices) == 1)
+    return None
+
+
+def _targets(texts, protected, f, signs):
     """Проверяем все фрагменты одной строки до записи. Сохраняем исходные координаты."""
     src, ops = edits.for_export(f)
     bad = (f.get("bad") or "").split(" … ")[0]
-    found = _find(texts, src, f.get("marker", ""))
+    if edits.list_sign(f, src, ops):
+        found = _point_target(signs, src, f.get("marker", ""))
+        if not found:
+            return []
+        ops = [dict(ops[0], start=0)]
+    else:
+        found = _find(texts, src, f.get("marker", ""))
     if found:
         p, pos, unique = found
         if unique and ops:
@@ -223,8 +309,9 @@ def _prepare(doc, findings):
     texts = [(p, _ptext(p)) for p in pars.values()]
     protected = _field_runs(doc.element.body)
     by_paragraph = defaultdict(list)
+    signs = list(_signs(texts)) if any(f.get("rule") == "list_end" for f in findings) else []
     for i, f in enumerate(findings, 1):
-        for p, start, end, good in _targets(texts, protected, f):
+        for p, start, end, good in _targets(texts, protected, f, signs):
             by_paragraph[p._p].append((start, end, i, good))
     # Пересекаться могут цитаты, но не сами замены. При конфликте оставляем примечания.
     blocked = set()
@@ -286,7 +373,9 @@ def review(src_path, findings, out_path, author="Корректор"):
     """→ (примечаний, исправлений, не найдено)."""
     doc = Document(src_path)
     date = dt.datetime.now().replace(microsecond=0).isoformat() + "Z"
-    rid = 9000
+    # В исходнике уже могут находиться правки других рецензентов.
+    used = {int(rid) for el in doc.element.iter() if (rid := el.get(qn("w:id"))) and rid.isdecimal()}
+    revision_ids = (i for i in count(1) if i not in used)
     n_comments = n_changes = 0
     findings = sorted(findings, key=lambda f: f.get("page", 0))
     placed = set()
@@ -296,10 +385,8 @@ def review(src_path, findings, out_path, author="Корректор"):
         first, last = runs[0], runs[-1]
         if good is not None:
             # правка: <w:del>как было</w:del><w:ins>как правильно</w:ins>
-            rid += 1
-            d = _rev("w:del", rid, author, date)
-            rid += 1
-            ins = _rev("w:ins", rid, author, date)
+            d = _rev("w:del", next(revision_ids), author, date)
+            ins = _rev("w:ins", next(revision_ids), author, date)
             _insert_text(ins, runs, good)
             first.addprevious(d)
             for r in runs:

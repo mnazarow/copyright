@@ -4,6 +4,8 @@ from collections import Counter
 
 from .autofix import hit
 from .common import norm
+from .numbers import UNIT
+from .scripts.scan import PAGE_LABEL
 
 # В PDF маркер бывает отдельным текстовым фрагментом, в том числе из символьного шрифта.
 _MARK = re.compile(r"^\s*(?:([•‣∙·▪▫■□●◦◆►⁃\uf0a7\uf0b7])|([-–—])(?=\s|$)|(\d{1,3}|[А-ЯЁа-яё])[.)](?=\s|$))\s*")
@@ -14,9 +16,10 @@ _OCR_MARK = re.compile(r'^[."„“>+*¢](?=\s|$)\s*')
 _INK_MARK = re.compile(r"^.\s*")
 _OCR_CODE = re.compile(r"(?<!\w)\d{2,}(?:[.,-]\d+){2,}[-‐‑]$")
 _ABBR = re.compile(r"(?:\b(?:мм|см|шт|мл|мин|сек|др|рис|табл|т\.\s*д|т\.\s*п|пр|руб|гг?)|\b[А-ЯЁ])\.$", re.IGNORECASE)
+_MEASURE_END = re.compile(rf"\d\s*(?!шт\.){UNIT}\.$")
 _WORD = re.compile(r"(?<![\w-])([А-ЯЁа-яё]+)[-\u00ad‐]$")
 _SUFFIX = re.compile(r"^([а-яё]+|[А-ЯЁ]+)(?![\w-])")
-_STANDARD = r"(?:ГОСТ(?:\s+[РP])?(?:\s+(?:ИСО|МЭК|ISO|IEC))?|ТУ|ОСТ|СТО|СП|СНиП|ISO|DIN|EN|IEC|МЭК)"
+_STANDARD = r"(?:ГОСТ(?:\s+[РP])?(?:\s+(?:ИСО|МЭК|ISO|IEC))?|ТУ(?:\s+РФ)?|ОСТ|СТО|СП|СНиП|ISO|DIN|EN|IEC|МЭК)"
 _CODE = re.compile(rf"(?<!\w)(?:{_STANDARD}\s+(?:[А-ЯA-Z]+\s+)?\d[\d.\-‐‑]*|\d{{2,}}(?:[.\-‐‑]\d+){{2,}})[-‐‑]$")
 
 
@@ -34,6 +37,15 @@ def _adjacent(left, right, same_row=False):
     return .35 * h < dy < 2.2 * h and abs(left["x"] - right["x"]) <= 4 * h
 
 
+def _tabbed_ending(left, right):
+    """Writer иногда выдает последнее слово после табуляции отдельной строкой PDF."""
+    return ("x" in left and "x" in right and "block" in left and left["block"] == right.get("block")
+            and left["y"] == right["y"] and left["height"] == right["height"]
+            and 0 <= right["x"] - left["right"] < left["height"]
+            and bool(_MARK.match(left["text"])) and left["text"][-1].isalpha()
+            and bool(re.fullmatch(r"[а-яё][а-яё-]*\.", right["text"].strip())))
+
+
 def _rows(lines, ocr):
     out = []
     for ln in lines:
@@ -43,6 +55,7 @@ def _rows(lines, ocr):
         if (out and _adjacent(out[-1], ln, True) and
                 (_MARK.fullmatch(out[-1]["text"]) or (ocr and _OCR_MARK.fullmatch(out[-1]["text"]))
                  or (out[-1].get("bullet") and len(out[-1]["text"]) == 1)
+                 or _tabbed_ending(out[-1], ln)
                  or (ocr and "x" in ln and out[-1]["block"] == ln["block"]
                      and ln["x"] - out[-1]["right"] < ln["height"]))):
             out[-1].update(text=out[-1]["text"] + " " + t, right=ln.get("right"))
@@ -97,7 +110,10 @@ def _ending(page, lines, n, last, marker, continued=False):
     # Выделение с контекстом исключает замену другой точки в том же пункте.
     pg, ocr = page["pdf_page"], page.get("ocr", False)
     text = " ".join(lines)
-    if not text.endswith((".", ",") if ocr else ".") or text.endswith(("..", "….")) or _ABBR.search(text):
+    if not text.endswith((".", ",") if ocr else ".") or text.endswith(("..", "….")):
+        return
+    # В «10 см.» точка завершает пункт, а в «см.» или «5 шт.» относится к сокращению.
+    if _ABBR.search(text) and not _MEASURE_END.search(text):
         return
     # Сохраняем неразрывные пробелы. При чередовании колонок сквозной цитаты в PDF нет.
     local = len(lines) > 1 and norm(text) not in page["source_text"]
@@ -145,7 +161,9 @@ _HYPHENATED = re.compile(r"(?<!\w)[а-яё]+[-‐‑][а-яё]+(?!\w)", re.IGNOR
 _MODEL = re.compile(r"(?<![\w-])(?:[A-ZА-ЯЁ]{2,10}[\dA-ZА-ЯЁ.]*|[A-ZА-ЯЁ]+\d+)[-‐‑]$")
 _DESIGNATION = re.compile(rf"\b{_STANDARD}(?:\s+[А-ЯA-Z])?$")
 _STD_NUMBER = re.compile(r"^(?:(?:Р|P)\s+)?(?:(?:ИСО|МЭК|ISO|IEC)\s+)?\d+(?:[-‐‑.]\d+)*(?!\w)")
+_TU_NUMBER = re.compile(r"^(?:РФ\s+)?\d+(?:[-‐‑.]\d+)*(?!\w)")
 _ENDING = re.compile(r"(?<!\w)\d+[-‐‑]$")
+_NOUN_SUFFIX = re.compile(r"(?:ом|ем|ам|ям|ах|ях|ов|ев|ей|ами|ями|ировк(?:а|и|е|у|ой|ою|ам|ами|ах))")
 
 
 def _error(left, right):
@@ -157,7 +175,11 @@ def _error(left, right):
         return "Знак или буква «й» оторваны от предыдущей буквы."
     if not (_VOWELS.intersection(a) and _VOWELS.intersection(b)):
         return "В одной из частей слова нет гласной."
-    if a in _PREFIX or a in _COMPOUND or _NOUN.fullmatch(a):
+    if a in _PREFIX:
+        return None
+    # «Насос-агрегат» пишется через дефис. В «насос-ом» и «блок-ировку»
+    # на следующую строку вынесли окончание или суффикс того же слова.
+    if (a in _COMPOUND or _NOUN.fullmatch(a)) and not _NOUN_SUFFIX.fullmatch(b):
         return None
     if a[-1] in _CONSONANTS and b[0] in _VOWELS:
         return "Гласная оторвана от предшествующей согласной."
@@ -185,8 +207,12 @@ def _split(page, a, b, n, compounds, following=None):
     x = _CODE.search(left) or _DESIGNATION.search(left) or _MODEL.search(left)
     if ocr and not x:
         x = _OCR_CODE.search(left)
-    y = (_STD_NUMBER.match(right) if x and x[0].startswith("ГОСТ") and x[0][-1].isalpha()
-         else re.match(r"^\d+(?:[-‐‑.]\d+)*(?!\w)", right))
+    if x and x[0].startswith("ГОСТ") and x[0][-1].isalpha():
+        y = _STD_NUMBER.match(right)
+    elif x and x[0] == "ТУ":
+        y = _TU_NUMBER.match(right)
+    else:
+        y = re.match(r"^\d+(?:[-‐‑.]\d+)*(?!\w)", right)
     rule, typ = "designation_break", "Типографика"
     if x and y:
         before, after = x[0], y[0]
@@ -398,11 +424,12 @@ def _layout_pages(idx):
         if p.get("ocr"):
             return []
         return [r for r in p.get(key + "_rows", []) if repeated[key, r["text"].strip()] < 2
-                and not re.fullmatch(r"\s*(?:(?:стр\.|страница)\s*)?\d+(?:\s*(?:из|/)\s*\d+)?\s*", r["text"], re.IGNORECASE)]
+                and not r["text"].strip().isdecimal() and not PAGE_LABEL.fullmatch(r["text"].strip())]
 
     for p in pages:
         ocr = p.get("ocr", False)
-        rows = _columns(_rows(margin(p, "head") + p["lines"] + margin(p, "foot"), ocr))
+        body = [r for r in p["lines"] if not PAGE_LABEL.fullmatch(r["text"].strip())]
+        rows = _columns(_rows(margin(p, "head") + body + margin(p, "foot"), ocr))
         source = norm(" ".join([ln["text"] for ln in p["lines"]] + p.get("head", []) + p.get("foot", [])))
         yield dict(p, source_text=source), rows, [_marker(r, ocr) for r in rows]
 

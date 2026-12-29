@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import zipfile
+import zlib
 
 from . import core
 from .pipeline import office, run
@@ -36,18 +38,112 @@ def mark_dirty(job):
     core.update_job(job["id"], revision=job["revision"])
 
 
-def _sha256(path):
+def stream_digest(file):
     digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1024 * 1024), b""):
-            digest.update(block)
+    for block in iter(lambda: file.read(1024 * 1024), b""):
+        digest.update(block)
     return digest.digest()
+
+
+def _sha256(path):
+    with open(path, "rb") as f:
+        return stream_digest(f)
+
+
+def record_integrity(folder, state, files):
+    """Обновляем суммы выгрузок только после сборки. Извлеченный текст неизменен до новой проверки."""
+    if "dump_sha256" not in state:
+        state["dump_sha256"] = _sha256(os.path.join(folder, "dump.json")).hex()
+    state["output_sha256"] = {key: _sha256(os.path.join(folder, name)).hex() for key, name in files.items()}
+
+
+def check_export(file, kind, expected):
+    """Проверяем именно те байты, которые попадут в ответ или в архив."""
+    if expected is not None:
+        if stream_digest(file).hex() != expected:
+            raise Conflict("Изменен файл отчета. Пересоберите отчет")
+    elif kind in ("docx", "docx_review"):
+        # В старых заданиях сравнить байты не с чем. Проверяем структуру и CRC всех частей Word.
+        try:
+            with zipfile.ZipFile(file) as doc:
+                if (not {"[Content_Types].xml", "word/document.xml"}.issubset(doc.namelist())
+                        or not doc.getinfo("word/document.xml").file_size or doc.testzip() is not None):
+                    raise zipfile.BadZipFile
+        except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, zlib.error) as exc:
+            raise Conflict("Поврежден файл отчета Word. Пересоберите отчет") from exc
+
+
+def validate_state(state):
+    """Поля, без которых нельзя показать замечания и заново собрать отчет."""
+    if not isinstance(state, dict) or not isinstance(state.get("findings"), list):
+        raise Conflict("Поврежден state.json задания")
+    if not any(key in state for key in ("report_base", "meta", "coverage", "output_sha256", "dump_sha256")):
+        return  # старое сокращенное состояние без данных для пересборки
+    cov = state.get("coverage", {})
+    files = state.get("verify", {}).get("files", {}) if isinstance(state.get("verify"), dict) else None
+    if (not isinstance(state.get("meta"), dict) or not state.get("report_base")
+            or not isinstance(state.get("pages"), int) or not isinstance(cov, dict)
+            or not isinstance(files, dict) or not isinstance(cov.get("found", 0), int)
+            or cov.get("found", 0) > len(state["findings"])):
+        raise Conflict("Неполные данные отчета в state.json")
+    hashes = state.get("output_sha256")
+    if "output_sha256" in state and (not isinstance(hashes, dict) or set(hashes) != set(files)
+                                     or not all(isinstance(v, str) and len(v) == 64 for v in hashes.values())
+                                     or not isinstance(state.get("dump_sha256"), str)):
+        raise Conflict("Повреждены контрольные суммы отчета в state.json")
+    fields = ("clause", "type", "src", "bad", "fix", "good", "note")
+    ids = set()
+    for f in state["findings"]:
+        if (not isinstance(f, dict) or not isinstance(f.get("id"), int) or f["id"] in ids
+                or not isinstance(f.get("page"), int) or not 1 <= f["page"] <= state["pages"]
+                or f.get("status") not in ("accepted", "rejected", "new")
+                or any(not isinstance(f.get(k), str) for k in fields)):
+            raise Conflict("Повреждено замечание в state.json")
+        ids.add(f["id"])
+
+
+def dump_requirements(state):
+    """Для прежних заданий используем связь выгрузки с цитатами и охватом страниц."""
+    if state.get("dump_sha256"):
+        return state["dump_sha256"], None, None, None
+    coverage = state.get("coverage", {})
+    unread = set(coverage["unread_pages"]) if "unread_pages" in coverage else None
+    citations = []
+    if state.get("verify", {}).get("ok"):
+        citations = [(f["page"], f["src"]) for f in run.report_findings(state, state.get("report_options", {}))]
+    return None, state["pages"], unread, citations
+
+
+def check_dump(file, requirements):
+    expected, count, unread, citations = requirements
+    if expected:
+        if stream_digest(file).hex() != expected:
+            raise Conflict("Изменен dump.json. Повторите проверку документа")
+        return
+    try:
+        dump = json.load(file)
+        pages = dump["lines"]
+        if not isinstance(pages, list) or len(pages) != dump["pages_count"] or len(pages) != count:
+            raise ValueError
+        texts = {}
+        for n, page in enumerate(pages, 1):
+            if page["pdf_page"] != n or not isinstance(page["lines"], list):
+                raise ValueError
+            lines = [row["text"] for row in page["lines"]] + page.get("head", []) + page.get("foot", [])
+            texts[n] = yo("".join(" ".join(lines).split()))
+            if unread is not None and n not in unread and not texts[n]:
+                raise ValueError
+        if any(yo("".join(src.split())) not in texts[n] for n, src in citations):
+            raise ValueError
+    except (KeyError, TypeError, ValueError) as exc:
+        raise Conflict("Отсутствуют текст или страницы в dump.json. Повторите проверку документа") from exc
 
 
 def rebuild(job, state, summary=None):
     jid = job["id"]
     if locked(job) or not state or job["status"] != "done":
         raise Conflict("Отчет недоступен для пересборки")
+    validate_state(state)
     if summary is not None:
         text = run.clean(yo(summary)).strip()
         if not text:
@@ -58,6 +154,8 @@ def rebuild(job, state, summary=None):
     st = core.load_settings()
     st.update(json.loads(job.get("settings") or "{}"))
     try:
+        with open(os.path.join(core.job_dir(jid), "dump.json"), "rb") as file:
+            check_dump(file, dump_requirements(state))
         name, checksum = job.get("source_name"), job.get("source_sha256")
         if not name or not checksum:
             # В старой БД нет контрольной суммы при загрузке. Фиксируем доступный
@@ -115,6 +213,7 @@ def current(job):
     state = core.load_state(job["id"])
     if not state or job["status"] != "done":
         raise Conflict("Отчет еще не готов")
+    validate_state(state)
     if locked(job):
         validate_approval(job, state)
     elif dirty(job):

@@ -48,6 +48,7 @@ def items(findings, accepted_only=False):
                         "pre": pre, "post": post, "fix": fix, "note": note.strip()[:900],
                         "quote": src if fix and not short_fix else "", "marker": f.get("marker") or "",
                         "point": f.get("rule") == "list_end",
+                        "sign": fix and edits.list_sign(f, src, ops),
                         "offset": len(src[:i].encode("utf-16-le")) // 2,
                         "status": f.get("status") or "new"})
     return out
@@ -149,6 +150,63 @@ function kHasMarker(t, marker) {
   } catch (e) { return false; }
 }
 
+function kListText(text) {
+  return kNorm(String(text).replace(/[\u00ad\u200b\u2060\ufeff]/g, "")).replace(/^ +| +$/g, "");
+}
+
+function kSigns(doc) {
+  // Сами знаки находим в макете. Отступы и скрытые переносы меняют длину цитаты из PDF.
+  var signs = [], span = 0, i, j, it, found, hit, prefix, chars, raw;
+  for (i = 0; i < KORREKTOR.items.length; i++) {
+    it = KORREKTOR.items[i];
+    if (it.sign) { span = Math.max(span, 2 * it.quote.length + it.marker.length + 64); }
+  }
+  for (j = 0; j < 2; j++) {
+    found = kCandidates(doc, j ? ";" : ".");
+    for (i = 0; i < found.length; i++) {
+      hit = found[i];
+      if (!hit.index) { continue; }
+      try {
+        chars = hit.parentStory.characters;
+        raw = chars.itemByRange(Math.max(0, hit.index - span), hit.index).contents;
+        if (typeof raw !== "string") { raw = raw.join(""); }
+        prefix = kListText(raw).slice(0, -1);
+        signs.push({hit: hit, completed: j === 1, prefix: prefix,
+                    compact: raw.indexOf("\u202f") < 0 ? "" : kListText(raw.replace(/\u202f/g, "")).slice(0, -1)});
+      } catch (e) { return null; }
+    }
+  }
+  return signs;
+}
+
+function kPoint(signs, it) {
+  var stem = kListText(it.quote).slice(0, -1), marked = null, plain = null, duplicate = false, completed = false;
+  if (!signs || !stem) { return "ambiguous"; }
+  var truncated = stem.split(" ").length >= 10, hasMarker = false;
+  for (var i = 0; i < signs.length; i++) {
+    var s = signs[i], prefix = s.prefix.slice(-stem.length) === stem ? s.prefix : s.compact;
+    if (it.marker && s.prefix.indexOf(it.marker) >= 0) { hasMarker = true; }
+    if (prefix.slice(-stem.length) !== stem) { continue; }
+    var before = prefix.slice(0, -stem.length), prev = before.replace(/ +$/, "");
+    var explicit = it.marker && (prev === it.marker || prev.slice(-it.marker.length - 1) === " " + it.marker);
+    if (!explicit && before && before.slice(-1) !== " ") { continue; }
+    if (truncated && it.marker && before.lastIndexOf(it.marker + " ") >= 0 &&
+        !/[.;|]/.test(before.slice(before.lastIndexOf(it.marker + " ") + it.marker.length))) { explicit = true; }
+    if (s.completed) { completed = true; continue; }
+    if (explicit) {
+      if (marked) { return "ambiguous"; }
+      marked = s.hit;
+    } else {
+      if (plain) { duplicate = true; }
+      plain = s.hit;
+    }
+  }
+  // Повторный запуск не должен исправить оставшееся совпадение в обычном предложении.
+  if (marked) { return marked; }
+  if (completed) { return "already"; }
+  return duplicate || (plain && hasMarker) ? "ambiguous" : plain;
+}
+
 function kTarget(doc, it) {
   var matches = kCandidates(doc, it.quote), q = null, i;
   if (!matches.length) { return null; }
@@ -190,14 +248,18 @@ function kAsk() {
 function kRun(opt) {
   var doc = app.activeDocument, log = [], cnt = {fixed: 0, marked: 0, already: 0, missing: 0, ambiguous: 0};
   // Разрешаем все адреса до записи: вторая цитата может включать текст первой правки.
-  var pending = [], blocked = {}, edges = [];
+  var pending = [], blocked = {}, edges = [], signs;
   var cFixed = opt.mark ? kCondition(doc, "Корректор: исправлено", UIColors.GRASS_GREEN) : null;
   var cCheck = opt.mark ? kCondition(doc, "Корректор: проверить", UIColors.YELLOW) : null;
   for (var i = 0; i < KORREKTOR.items.length; i++) {
     var it = KORREKTOR.items[i], head = "№ " + it.n + " (стр. " + it.page + ") «" + it.bad + "»";
     if (opt.accepted && it.status !== "accepted") { continue; }
     var t, allowFix = it.fix && opt.fix;
-    if (it.quote) {
+    if (it.sign) {
+      if (signs === undefined) { signs = kSigns(doc); }
+      t = kPoint(signs, it);
+      if (t === "already") { cnt.already++; log.push(head + ": уже исправлено"); continue; }
+    } else if (it.quote) {
       t = kTarget(doc, it);
       if (t === null && !it.point) {
         allowFix = false;

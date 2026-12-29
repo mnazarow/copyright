@@ -20,9 +20,13 @@
       {% elif job.status != 'uploading' %}
       <form method="post" action="/job/{{ job.id }}/restart" onsubmit="return confirm('Проверить документ заново с текущими настройками? Ручные отметки будут потеряны.')">
         <input type="hidden" name="generation" value="{{ job.generation }}">
+        <input type="hidden" name="revision" value="{{ job.revision }}">
+        <input type="hidden" name="stage" value="{{ job.wf_state or 'pending' }}">
         <button class="btn ghost small">Проверить заново</button></form>
       <form method="post" action="/job/{{ job.id }}/delete" onsubmit="return confirm('Удалить задание и все его файлы?')">
         <input type="hidden" name="generation" value="{{ job.generation }}">
+        <input type="hidden" name="revision" value="{{ job.revision }}">
+        <input type="hidden" name="stage" value="{{ job.wf_state or 'pending' }}">
         <button class="btn danger small">Удалить</button></form>
       {% endif %}
       {% endif %}

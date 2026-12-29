@@ -8,6 +8,7 @@ import tarfile
 from pathlib import Path
 
 import pytest
+from docx import Document
 
 from app import backup, core, crypt
 
@@ -49,7 +50,7 @@ def job(batch=""):
     d = Path(core.job_dir(jid))
     (d / "exports").mkdir(parents=True)
     (d / "source.pdf").write_bytes(body)
-    (d / "exports" / "report.docx").write_bytes(b"report")
+    Document().save(d / "exports" / "report.docx")
     core.save_state(jid, {"findings": [], "verify": {"files": {"docx": "exports/report.docx"}}})
     core.update_job(jid, status="done", pages=1, verify_ok=1, verify_score="25/25", finished="2020-01-01")
     return jid
@@ -84,7 +85,8 @@ def test_upload_after_snapshot_not_restored(storage, monkeypatch):
     assert not Path(core.job_dir(new)).exists()
 
 
-@pytest.mark.parametrize("defect", ["source.pdf", "state.json", "exports/report.docx", "extra", "hash", "version"])
+@pytest.mark.parametrize("defect", ["source.pdf", "state.json", "exports/report.docx", "corrupt_docx",
+                                   "extra", "hash", "version"])
 def test_incomplete_backup_cannot_replace_data(storage, defect):
     jid = job()
     path = backup.run()
@@ -93,7 +95,10 @@ def test_incomplete_backup_cannot_replace_data(storage, defect):
         for m in src:
             if m.name == f"data/jobs/{jid}/{defect}":
                 continue
-            if (defect == "hash" and m.name.endswith("/source.pdf")) or (
+            if defect == "corrupt_docx" and m.name.endswith("/exports/report.docx"):
+                m.size = 2
+                dst.addfile(m, io.BytesIO(b"PK"))
+            elif (defect == "hash" and m.name.endswith("/source.pdf")) or (
                     defect == "version" and m.name.endswith("/settings.json")):
                 content = b'{"_version":"invalid"}' if defect == "version" else b"%PDF-edited"
                 m.size = len(content)

@@ -104,8 +104,7 @@ function initJob(id, generation, revision) {
   async function updateRevision(resp) {
     const r = await resp.json();
     revision = r.revision;
-    const field = $('.wf-form [name="revision"]');
-    if (field) field.value = revision;
+    $$('.wf-form [name="revision"], .job-head [name="revision"]').forEach(field => { field.value = revision; });
     if ($('#dirty-report')) $('#dirty-report').hidden = false;
   }
   const pre = $('#joblog');

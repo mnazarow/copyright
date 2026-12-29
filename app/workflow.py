@@ -117,9 +117,10 @@ def _self_check(user, job, act):
     return False
 
 
-def blockers(job, st=None):
+def blockers(job, st=None, *, state=None, before_build=False):
     """Почему документ нельзя согласовать (настройки «Согласовывать только…»)."""
-    state = core.load_state(job["id"])
+    if state is None:
+        state = core.load_state(job["id"])
     if not state or not isinstance(state.get("findings"), list):
         return ["состояние документа недоступно"]
     coverage = state.get("coverage") or {}
@@ -127,7 +128,7 @@ def blockers(job, st=None):
         return ["не удалось прочитать ни одной страницы"]
     st = st or core.load_settings()
     out = []
-    if st.get("workflow_require_verified", True) and not job.get("verify_ok"):
+    if not before_build and st.get("workflow_require_verified", True) and not job.get("verify_ok"):
         out.append("отчет не прошел машинную проверку оформления (25 требований)")
     if st.get("workflow_require_reviewed", True):
         n = sum(1 for f in state["findings"] if f.get("status") not in ("accepted", "rejected") and not f.get("auto"))
@@ -164,14 +165,22 @@ def _act(request, jid, action, comment):
             reports.validate_approval(job, state)
             digest = job["wf_digest"]
         else:
+            # Отказ из-за неразобранных замечаний или непрочитанных страниц не меняет ни файлы,
+            # ни версию. Результат проверки оформления можно оценить только после пересборки.
+            reports.validate_state(state)
+            b = blockers(job, st, state=state, before_build=True)
+            if b:
+                raise ValueError("согласовать пока нельзя: " + "; ".join(b))
             # Сборка при согласовании также обновляет отчеты, созданные до введения версий.
-            reports.mark_dirty(job)
+            core.update_job(jid, report_revision=-1)
             reports.rebuild(job, state)
             job = core.get_job(jid)
-            digest = reports.fingerprint(job, state)
-        b = blockers(job, st)
+        b = blockers(job, st, state=state)
         if b:
             raise ValueError("согласовать пока нельзя: " + "; ".join(b))
+        if action == "approve":
+            # Новая версия и отпечаток вступают в силу в одной транзакции с согласованием.
+            digest = reports.fingerprint(dict(job, revision=job["revision"] + 1), state)
     if action == "approve" and not st.get("workflow_sign_required", True):
         dst = "signed"                                 # утверждение руководителем выключено — согласование финальное
     now = dt.datetime.now().isoformat(timespec="seconds")
@@ -179,8 +188,10 @@ def _act(request, jid, action, comment):
         cur = c.execute("SELECT wf_state FROM jobs WHERE id=? AND status='done'", (jid,)).fetchone()
         if not cur or (cur[0] or "") != (job.get("wf_state") or ""):
             raise ValueError("этап документа уже изменил другой сотрудник — обновите страницу")
-        c.execute("UPDATE jobs SET wf_state=?, wf_by=?, wf_since=?, wf_digest=? WHERE id=?",
-                  (dst, (user or {}).get("login", ""), now, digest, jid))
+        delta = int(action == "approve")
+        c.execute("UPDATE jobs SET wf_state=?, wf_by=?, wf_since=?, wf_digest=?, "
+                  "revision=revision+?, report_revision=report_revision+? WHERE id=?",
+                  (dst, (user or {}).get("login", ""), now, digest, delta, delta, jid))
         c.execute("INSERT INTO job_events(job, ts, user, action, state_from, state_to, comment) VALUES(?,?,?,?,?,?,?)",
                   (jid, now, (user or {}).get("login", ""), action, job.get("wf_state") or "", dst, comment))
     users.audit(request, "workflow", jid, {"action": label, "to": STATES[dst], "comment": comment[:300]})

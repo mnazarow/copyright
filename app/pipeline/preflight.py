@@ -7,6 +7,7 @@ import pymupdf
 from . import edits
 from .common import safe_dpi, yo
 from .numbers import UNIT
+from .scripts.scan import PAGE_LABEL, large_image
 
 
 def preflight(pdf_path, st, dump):
@@ -24,21 +25,25 @@ def _image_boxes(page):
         return []
 
 
-_PAGE_LABEL = re.compile(r"(?:(?:стр\.?|страница|page)\s*\d+|\d+\s*(?:из|/|of)\s*\d+)", re.IGNORECASE)
 _WORD = re.compile(r"[а-яё]{3,}|[a-z]{3,}", re.IGNORECASE)
 _MEASUREMENT = re.compile(rf"[+−-]?\d+(?:[.,]\d+)?\s*{UNIT}\.?")
+_TITLE = re.compile(r"(?:\d+(?:\.\d+)*\.?\s+)?[А-ЯЁA-Z][^.!?;\d]{0,90}")
 
 
-def _body_text(lines, height):
+def _body_text(lines, height, scan=False):
     """Колонтитулы уже отделены extract.py. Номер иногда напечатан внутри основной области."""
     parts = []
     for row in lines:
         text = row["text"].strip()
-        if _PAGE_LABEL.fullmatch(text):
+        if PAGE_LABEL.fullmatch(text):
             continue
-        if text.isdecimal() and len(text) <= 4 and "y" in row:
+        if height and "y" in row:
             y = row["y"] + row.get("height", 0) / 2
-            if y < .12 * height or y > .88 * height:
+            if text.isdecimal() and len(text) <= 4 and (y < .12 * height or y > .88 * height):
+                continue
+            # Заголовок поверх скана не подтверждает чтение его содержимого.
+            # Строки с параметрами оборудования и самостоятельные фразы оставляем.
+            if scan and (y < .15 * height or y > .85 * height) and _TITLE.fullmatch(text):
                 continue
         parts.append(text)
     return " ".join(parts)
@@ -47,11 +52,26 @@ def _body_text(lines, height):
 def has_text(page):
     if page.get("ocr"):
         return True
-    text = _body_text(page["lines"], page.get("page_height", 0))
+    text = _body_text(page["lines"], page.get("page_height", 0), scan=page.get("big_image"))
     if page.get("big_image"):
-        return len(text) >= 5
-    return bool(text) or any(s.strip() and not s.strip().isdecimal() and not _PAGE_LABEL.fullmatch(s.strip())
+        return len(text) >= 5 or bool(_MEASUREMENT.fullmatch(text))
+    return bool(text) or any(s.strip() and not s.strip().isdecimal() and not PAGE_LABEL.fullmatch(s.strip())
                              for key in ("head", "foot") for s in page.get(key, []))
+
+
+def _new_lines(lines, original):
+    """Убираем повторы уже известных строк по месту, даже если OCR исказил буквы."""
+    native = [r for key in ("head_rows", "lines", "foot_rows") for r in original.get(key, [])
+              if "height" in r and "x" in r and "right" in r]
+    if not native:
+        return lines
+    result = []
+    for row in lines:
+        center = row["y"] + row["height"] / 2
+        if not any(r["y"] <= center <= r["y"] + r["height"] and
+                   row["x"] < r["right"] and row["right"] > r["x"] for r in native):
+            result.append(row)
+    return result
 
 
 def _readable_ocr(lines, height, original):
@@ -89,14 +109,18 @@ def _preflight(doc, st, dump):
                     fonts.setdefault(name, []).append(pno)
         # Берём основной текст из того же разбора, который получат правила.
         # В полном текстовом слое даже «Стр. 1» раньше отключало OCR.
-        txt = _body_text(pages[pno]["lines"], page.rect.height) if pno in pages else page.get_text().strip()
+        source = pages.get(pno)
+        if source is None:
+            source = {"lines": [{"y": b[1], "height": b[3] - b[1], "text": b[4]}
+                                for b in page.get_text("blocks") if b[6] == 0],
+                      "page_height": page.cropbox.height}
         imgs = page.get_images(full=True)
-        boxes = _image_boxes(page) if imgs and ((len(txt) < 20) or min_dpi) else []
-        if len(txt) < 5 and (imgs or pages.get(pno, {}).get("big_image")):
-            area = page.rect.width * page.rect.height
-            if pages.get(pno, {}).get("big_image") or any(r.get_area() > area * .6 for r, _, _ in boxes):
-                res["scans"].append(pno)          # без текста: иллюстрация или скан — уточняет OCR
-        if technical and len(txt) < 5 and not imgs:
+        boxes = _image_boxes(page) if imgs and (min_dpi or "big_image" not in source) else []
+        if "big_image" not in source:
+            source["big_image"] = large_image((r for r, _, _ in boxes), page.cropbox.width, page.cropbox.height)
+        if source["big_image"] and not has_text(source):
+            res["scans"].append(pno)
+        if technical and not imgs and len(_body_text(source["lines"], page.cropbox.height)) < 5:
             try:
                 curves = sum(1 for dr in page.get_drawings() if "f" in (dr.get("type") or "")
                              for it in dr["items"] if it[0] == "c")
@@ -162,6 +186,9 @@ def _ocr_pages(doc, pages, dump, log):
     by_page = {p["pdf_page"]: p for p in dump["lines"]}
     dump["ocr"] = {"done": done, "skipped": skipped, "failed": failed}
     for pno in pages:
+        if by_page[pno].get("ocr"):
+            done.append(pno)
+            continue
         try:
             # TextPage хранит слабую ссылку на Page. Объект должен жить до конца извлечения.
             page = doc[pno - 1]
@@ -195,10 +222,14 @@ def _ocr_pages(doc, pages, dump, log):
                         if len(first["text"].strip()) == 1 and _solid_marker(page, first):
                             lines[-1]["bullet"] = True
         p = by_page[pno]
-        if not _readable_ocr(lines, page.rect.height, p):
+        lines = _new_lines(lines, p)
+        if not _readable_ocr(lines, d["height"], p):
             log(f"OCR: на стр. {pno} читаемый текст не найден")
             skipped.append(pno)
             continue
+        # Сохраняем исходное написание заголовков. Колонтитулы уже есть в head и foot.
+        if p["lines"]:
+            lines = sorted([*p["lines"], *lines], key=lambda r: r["y"])
         p["lines"] = lines
         p["ocr"] = True
         done.append(pno)

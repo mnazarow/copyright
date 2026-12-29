@@ -24,8 +24,14 @@ from .numbers import UNIT as _UNIT
 
 NB = " "
 _FACTOR = r"\d+(?:[.,]\d+)?"
+_RANGE = re.compile(rf"(?<![\w./\-№])({_FACTOR})-({_FACTOR})(?={_UNIT}(?!\w)|(?![\w./\-]))")
+_WITH_UNIT = re.compile(rf"\s*{_UNIT}(?!\w)")
 _TIMES = r"\s*[хx×*]\s*"
-_ARTICLE_LABEL = re.compile(r"\b(?:артикул|арт\.|код)\s*[:№]?\s*$", re.IGNORECASE)
+_ARTICLE_LABEL = re.compile(r"\b(?:артикул|арт\.|код)\s*[:№]?\s*[«\"(]?$", re.IGNORECASE)
+_ADDRESS_LABEL = re.compile(r"\b(?:д\.|дом|стр\.|строение|корп\.|корпус|вл\.|владение|оф\.|офис|кв\.|квартира)"
+                            r"\s*№?\s*$", re.IGNORECASE)
+_TOKEN_PREFIX = re.compile(r"[\w./*#‑-]*$")
+_NUMERIC_RULES = {"unit", "range", "digitword", "decimal", "degree", "thousands"}
 _DIMENSIONS = re.compile(
     rf"(?<![\w.*#-])(?<!\d,){_FACTOR}(?:{_TIMES}{_FACTOR})+"
     rf"(?![.,]\d)(?=\s*(?P<unit>{_UNIT}|mm|cm|m)(?!\w)|[^\w*#-]|$)"
@@ -58,6 +64,23 @@ def each_line(idx):
 
 
 # ------------------------------------------------------------------ типографика
+def _in_code(text, pos):
+    """Проверяем начало обозначения, даже если совпала лишь часть числа после точки."""
+    before = text[max(0, pos - 96):pos]
+    prefix = _TOKEN_PREFIX.search(before)
+    if _ARTICLE_LABEL.search(before, 0, prefix.start()):
+        return True
+    # В AB-2.5мм, НС2.5мм цифры являются частью кода. У знака минус и
+    # у второго множителя в 2x3.5мм буквенного префикса нет.
+    token = prefix[0].lstrip("-‑")
+    return bool(token and token[0].isalpha())
+
+
+def _is_measurement(m, text):
+    # В адресах «д. 35А» и «стр. 1В» буква является частью номера здания.
+    return m[2] not in ("А", "В") or not _ADDRESS_LABEL.search(text, max(0, m.start() - 40), m.start())
+
+
 def rule_regex(idx, rule, rx, repl, type_, note, cond=None, group_by_bad=False, need=None):
     """need — знаки, без которых правило не сработает: строки без них не проверяются (и регулярное выражение
     не перебирает длинные строки впустую)."""
@@ -68,6 +91,8 @@ def rule_regex(idx, rule, rx, repl, type_, note, cond=None, group_by_bad=False, 
         if need and not any(c in text for c in need):
             continue
         for m in rx.finditer(text):
+            if rule in _NUMERIC_RULES and _in_code(text, m.start()):
+                continue
             if cond and not cond(m, text):
                 continue
             bad = m.group(0)
@@ -80,6 +105,8 @@ def rule_regex(idx, rule, rx, repl, type_, note, cond=None, group_by_bad=False, 
 
 
 def range_cond(m, text):
+    if "." in m[0] and not _WITH_UNIT.match(text, m.end()):
+        return False  # Без единицы это может быть номер версии или раздела.
     a, b = (float(x.replace(",", ".")) for x in m.groups())
     before = text[max(0, m.start() - 32):m.start()]
     return a < b and not STD.search(before) and not re.search(r"[A-Za-z]\s*$", before)
@@ -94,7 +121,7 @@ def _dimensions(idx, st):
         if not any(c in text for c in "хx×*"):
             continue
         for m in _DIMENSIONS.finditer(text):
-            if _ARTICLE_LABEL.search(text, max(0, m.start() - 40), m.start()):
+            if _in_code(text, m.start()):
                 continue
             good = m[0]
             notes = []
@@ -117,7 +144,7 @@ def _dimensions(idx, st):
 def typography(idx, st):
     H = []
     if st.get("typo_range_dash"):
-        H += rule_regex(idx, "range", r"(?<![\w./\-№])(\d+(?:,\d+)?)-(\d+(?:,\d+)?)(?![\w./\-])", r"\1–\2",
+        H += rule_regex(idx, "range", _RANGE, r"\1–\2",
                         "Типографика", "В диапазоне чисел ставится короткое тире без пробелов, а не дефис (п. 5.2).",
                         cond=range_cond, need="-")
     if st.get("typo_space_after_dot"):
@@ -164,9 +191,10 @@ def typography(idx, st):
                         cond=lambda m, t: " = " not in m.group(0), need="=")
     if st.get("typo_unit"):
         # «20x30мм» — последняя величина начинается после буквы, обозначающей умножение.
-        H += rule_regex(idx, "unit", rf"(?:(?<![\w.])|(?<=\d[xх]))({_FACTOR})({_UNIT})(?!\w)",
+        H += rule_regex(idx, "unit", rf"(?<!\d,)(?:(?<![\w.])|(?<=\d[xх]))({_FACTOR})({_UNIT})(?!\w)",
                         r"\1" + NB + r"\2", "Типографика",
-                        "Между числом и единицей измерения нужен неразрывный пробел (п. 5.3, ГОСТ 8.417).")
+                        "Между числом и единицей измерения нужен неразрывный пробел (п. 5.3, ГОСТ 8.417).",
+                        cond=_is_measurement)
     dimensions = _dimensions(idx, st)
     H += dimensions
     if st.get("typo_mwc"):
@@ -180,7 +208,7 @@ def typography(idx, st):
                         r"\1\2", "Единообразие",
                         "Четырехзначные числа пишутся слитно, пробелом разбиваются числа от пяти знаков "
                         "(1200, но 12 000).")
-    units = r"(?=\s?(?:мм|см|м|м³|м3|км|кг|т|л|шт|руб|₽|Вт|кВт|Па|кПа|МПа|бар|ч|об/мин|°С|°C)(?![\wА-яЁё]))"
+    units = rf"(?=\s?(?:{_UNIT}|м3|т|руб|₽|ч)(?!\w))"
     if th == "space4":                                 # «всегда пробел»: 1 200 мм (только числа с единицами — не годы и артикулы)
         H += rule_regex(idx, "thousands", r"(?<![\d,.\w-])(\d)(\d{3})(?![\d,.])" + units, r"\1" + NB + r"\2", "Единообразие",
                         "В документе принято разбивать на разряды и четырехзначные числа (1 200), неразрывным пробелом.")
@@ -195,11 +223,14 @@ def typography(idx, st):
     def standalone(m, text):
         return (text, m.end()) not in ends
 
+    # В «1.5–3.5 кПа» единица после второй границы относится к обеим величинам.
+    decimal_unit = rf"(?=(?:[-–]{_FACTOR})?\s?(?:{_UNIT}(?!\w)|[%°˚º]))"
     if st.get("decimal_separator", "comma") == "comma":
-        H += rule_regex(idx, "decimal", r"(?<![\d.])(\d+)\.(\d{1,3})(?=\s?(?:(?:мм|см|м|кг|кВт|Вт|бар|МПа|л)(?![\wА-яЁё])|%|°))",
+        H += rule_regex(idx, "decimal", r"(?<![\d.])(\d+)\.(\d{1,3})" + decimal_unit,
                         r"\1,\2", "Типографика", "В русском тексте десятичный разделитель — запятая.", cond=standalone)
     else:                                              # точка (англоязычные документы)
-        H += rule_regex(idx, "decimal", r"(?<![\d,])(\d+),(\d{1,3})(?=\s?(?:(?:mm|cm|m|kg|kW|W|bar|MPa|l|мм|см|м|кг|кВт|Вт|бар|МПа|л)(?![\wА-яЁё])|%|°))",
+        en_unit = r"(?=\s?(?:mm|cm|m|kg|kW|W|bar|MPa|l)(?!\w))"
+        H += rule_regex(idx, "decimal", rf"(?<![\d,])(\d+),(\d{{1,3}})(?:{decimal_unit}|{en_unit})",
                         r"\1.\2", "Типографика", "В документе принята точка как десятичный разделитель (настройка).",
                         cond=standalone)
     # стандарты
@@ -633,6 +664,12 @@ def build_findings(hits, threshold):
         groups[h["group"]].append(h)
     # правило с одной группой на весь документ (типографика) группируется по правилу
     findings, rejected = [], []
+    hidden = defaultdict(list)
+    visible = []
+
+    def location(h):
+        return h["page"], h["line"], tuple(h.get("anchor") or ())
+
     for hs in groups.values():
         pages = sorted({h["page"] for h in hs})
         if len(hs) >= threshold and hs[0]["rule"] not in ("hanging", "table", "toc", "ref", "requisites"):
@@ -645,22 +682,35 @@ def build_findings(hits, threshold):
                          (f", например {', '.join('«' + e + '»' for e in examples)}." if len(examples) > 1 else "."))
             f["systemic"] = len(hs)
             findings.append(f)
-            # В системной строке показываем один пример, но исправляем все совпадения в этой цитате.
-            ops = edits.plan(f)
-            offset = hs[0]["start"] - ops[0]["start"] if "start" in hs[0] and ops else None
+            visible.append((hs[0], f))
             for h in hs[1:]:
-                if (offset is not None and "start" in h and h["page"] == f["page"]
-                        and h["line"] == hs[0]["line"] and h.get("anchor") == hs[0].get("anchor")
-                        and offset <= h["start"] and h["start"] + len(h["bad"]) <= offset + len(f["src"])):
-                    other = to_finding(dict(h, line=f.get("source_quote", f["src"]), start=h["start"] - offset))
-                    if other:
-                        merge_same_place(f, other)
+                if "start" in h:
+                    hidden[location(h)].append(h)
                 rejected.append({"text": h["token"], "reason": f"учтено системной строкой, стр. {f['page']}"})
         else:
             for h in hs:
                 f = to_finding(h)
                 if f:
                     findings.append(f)
+                    visible.append((h, f))
+    # Системная строка заменяет повторы в отчете. Если то же место видно
+    # по другому правилу, его правка должна включать и скрытые повторы.
+    for h, f in visible:
+        related = hidden.get(location(h))
+        if not related or "start" not in h or not f.get("edits"):
+            continue
+        offset = h["start"] - f["edits"][0]["start"]
+        for other in related:
+            # Чужое системное правило добавляем только к той же величине.
+            # Иначе, например, правка единицы начнет менять стоящий рядом бренд.
+            if other["group"] != h["group"] and (other["start"] >= h["start"] + len(h["bad"])
+                                                 or h["start"] >= other["start"] + len(other["bad"])):
+                continue
+            pos = other["start"] - offset
+            if 0 <= pos and pos + len(other["bad"]) <= len(f["src"]):
+                extra = to_finding(dict(other, line=f.get("source_quote", f["src"]), start=pos))
+                if extra:
+                    merge_same_place(f, extra)
     return findings, rejected
 
 

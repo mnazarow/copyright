@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import threading
 import time
@@ -841,13 +842,14 @@ def _check_action(job, generation):
 
 
 def _cancel(request, jid, generation):
-    job = core.get_job(jid)
-    if not job:
-        raise HTTPException(404, "Задание не найдено")
-    if not _may_manage(request, job):
-        raise HTTPException(403, "Остановить задание может корректор, администратор или тот, кто его загрузил")
-    _check_action(job, generation)
-    res = core.cancel_job(jid)
+    with core.state_lock(jid):
+        job = core.get_job(jid)
+        if not job:
+            raise HTTPException(404, "Задание не найдено")
+        if not _may_manage(request, job):
+            raise HTTPException(403, "Остановить задание может корректор, администратор или тот, кто его загрузил")
+        _check_action(job, generation)
+        res = core.cancel_job(jid)
     if res:
         users.audit(request, "job_cancel", jid, job["name"] + (" (из очереди)" if res == "stopped" else ""))
     return res
@@ -908,6 +910,22 @@ def job_file(jid: int, kind: str):
         return _job_file(jid, kind)
 
 
+@contextlib.contextmanager
+def _export_snapshot(path, kind, state):
+    """И в отдельном ответе, и в ZIP выдаем проверенный снимок, а не повторно открытый файл."""
+    with tempfile.SpooledTemporaryFile(max_size=2**20) as snap:
+        try:
+            with open(path, "rb") as fh:
+                shutil.copyfileobj(fh, snap, length=2**20)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Файл отчета не найден на сервере — нажмите «Пересобрать отчет» или проверьте документ заново") from exc
+        size = snap.tell()
+        snap.seek(0)
+        reports.check_export(snap, kind, state.get("output_sha256", {}).get(kind))
+        snap.seek(0)
+        yield snap, size
+
+
 def _job_file(jid, kind):
     job = core.get_job(jid)
     if not job:
@@ -926,24 +944,17 @@ def _job_file(jid, kind):
     if not fn:
         raise HTTPException(404, "Этот формат не создавался — включите его в настройках «Отчет» → «Форматы отчета»")
     path = os.path.join(core.job_dir(jid), fn)
-    if not os.path.exists(path):
-        raise HTTPException(404, "Файл отчета не найден на сервере — нажмите «Пересобрать отчет» или проверьте документ заново")
     # FileResponse открывает путь позже, когда блокировка уже отпущена. Сохраняем снимок
     # до выхода из state_lock, чтобы параллельная пересборка не подменила файл на лету.
     with contextlib.ExitStack() as files:
-        snap = files.enter_context(tempfile.SpooledTemporaryFile(max_size=2**20))
-        with open(path, "rb") as fh:
-            while block := fh.read(2**20):
-                snap.write(block)
+        snap, size = files.enter_context(_export_snapshot(path, kind, state))
         headers = FileResponse(path, filename=os.path.basename(fn)).headers
-        headers["content-length"] = str(snap.tell())
+        headers["content-length"] = str(size)
         if "accept-ranges" in headers:
             del headers["accept-ranges"]
-        snap.seek(0)
-        response = StreamingResponse(iter(lambda: snap.read(256 * 1024), b""), headers=headers,
-                                     background=BackgroundTask(snap.close))
-        files.pop_all()  # Снимок закрывает StreamingResponse после передачи последнего блока.
-        return response
+        # Снимок должен оставаться открытым до передачи последнего блока.
+        return StreamingResponse(iter(lambda: snap.read(256 * 1024), b""), headers=headers,
+                                 background=BackgroundTask(files.pop_all().close))
 
 
 @app.get("/job/{jid}/page/{n}.png")
@@ -1111,8 +1122,8 @@ def _job_zip(jid, state):
             if kind == "docx" and hide_docx:             # п. 0.9: непринятый отчет не выдается
                 continue
             p = os.path.join(core.job_dir(jid), fn)
-            if os.path.exists(p):
-                z.write(p, os.path.basename(fn))
+            with _export_snapshot(p, kind, state) as (snap, _), z.open(os.path.basename(fn), "w") as dest:
+                shutil.copyfileobj(snap, dest, length=2**20)
         try:
             js, name = _indesign(jid)
             z.writestr(name, js)
@@ -1134,25 +1145,40 @@ def _idle_job(jid, request=None):
     return job
 
 
-@app.post("/job/{jid}/delete")
-def job_delete(request: Request, jid: int, generation: int | None = Form(None)):
+def _confirmed_job(request, jid, generation, revision, stage):
+    """Вызывается под state_lock вплоть до смены статуса. Подтверждение относится к увиденной версии."""
     job = _idle_job(jid, request)
     _check_action(job, generation)
-    if not core.claim_idle(jid, "deleting"):
-        raise HTTPException(409, "Задание сейчас выполняется — дождитесь окончания проверки")
-    core.delete_job(jid)
+    # Старые формы с одним номером проверки не показывали последующие решения и согласование.
+    # Неверсионированные вызовы прежних клиентов остаются совместимыми до восстановления.
+    versioned = generation is not None or revision is not None or stage is not None
+    if versioned and ((revision if revision is not None else 0) != job["revision"]
+                      or (stage or "pending") != (job.get("wf_state") or "pending")):
+        raise HTTPException(409, "Изменились решения или этап согласования. Обновите страницу и подтвердите действие заново")
+    return job
+
+
+@app.post("/job/{jid}/delete")
+def job_delete(request: Request, jid: int, generation: int | None = Form(None),
+               revision: int | None = Form(None), stage: str | None = Form(None)):
+    with core.state_lock(jid):
+        job = _confirmed_job(request, jid, generation, revision, stage)
+        if not core.claim_idle(jid, "deleting"):
+            raise HTTPException(409, "Задание сейчас выполняется — дождитесь окончания проверки")
+        core.delete_job(jid)
     analytics.decisions_changed()
     users.audit(request, "job_delete", jid, job["name"])
     return RedirectResponse("/jobs", status_code=303)
 
 
 @app.post("/job/{jid}/restart")
-def job_restart(request: Request, jid: int, generation: int | None = Form(None)):
-    job = _idle_job(jid, request)
-    _check_action(job, generation)
-    _source(job)
-    if not core.restart_job(jid, request):
-        raise HTTPException(409, "Задание сейчас выполняется — дождитесь окончания проверки")
+def job_restart(request: Request, jid: int, generation: int | None = Form(None),
+                revision: int | None = Form(None), stage: str | None = Form(None)):
+    with core.state_lock(jid):
+        job = _confirmed_job(request, jid, generation, revision, stage)
+        _source(job)
+        if not core.restart_job(jid, request):
+            raise HTTPException(409, "Задание сейчас выполняется — дождитесь окончания проверки")
     users.audit(request, "job_restart", jid, job["name"])
     analytics.decisions_changed()
     return RedirectResponse(f"/job/{jid}", status_code=303)

@@ -142,8 +142,11 @@ def _save_status(**kw):
 
 
 def _state_outputs(state, jid):
-    if not isinstance(state, dict) or not isinstance(state.get("findings"), list):
-        raise TypeError(f"поврежден state.json задания {jid}")
+    from . import reports
+    try:
+        reports.validate_state(state)
+    except reports.Conflict as exc:
+        raise ValueError(f"задание {jid}: {exc}") from exc
     verify = state.get("verify", {})
     files = verify.get("files", {}) if isinstance(verify, dict) else None
     if not isinstance(files, dict) or any(not isinstance(name, str) or not name for name in files.values()):
@@ -174,6 +177,15 @@ def _safety_states(tar, dbcopy, arc, jobs):
         prefix = f"{arc}/jobs/{jid}/"
         outputs = _state_outputs(state, jid)
         missing = {key for key, name in outputs.items() if prefix + name not in files}
+        if state.get("report_base") and not reports.locked(job):
+            # Поврежденную выгрузку открытого задания можно пересобрать так же, как пропавшую.
+            for key, name in outputs.items():
+                if key not in missing:
+                    try:
+                        with open(os.path.join(core.job_dir(jid), name), "rb") as file:
+                            reports.check_export(file, key, state.get("output_sha256", {}).get(key))
+                    except (OSError, reports.Conflict):
+                        missing.add(key)
         if missing:
             # Сохраняем исходный state отдельно. В штатной части архива остаются все решения
             # и ссылки на реально сохраненные выгрузки. Рабочие файлы и БД не меняются.
@@ -183,6 +195,8 @@ def _safety_states(tar, dbcopy, arc, jobs):
                 raise ValueError(f"нельзя восстановить недостающие отчеты задания {jid} из страховочной копии")
             add(f"{arc}/.safety-original/{jid}.json", raw)
             state["verify"]["files"] = {key: name for key, name in outputs.items() if key not in missing}
+            for key in missing:
+                state.get("output_sha256", {}).pop(key, None)
             state["verify"]["ok"] = False
             raw = json.dumps(state, ensure_ascii=False, indent=1).encode("utf-8")
             rebuild.append((jid,))
@@ -474,28 +488,11 @@ def verify(path, st=None, *, record=True):
     return res
 
 
-def _dump_pages(tar, member, jid):
-    """При пересборке verify.py сверяет цитаты и кандидатов с извлеченным текстом."""
-    try:
-        with tar.extractfile(member) as fh:
-            dump = json.load(fh)
-        pages = dump["lines"]
-        if not isinstance(pages, list) or len(pages) != dump["pages_count"]:
-            raise ValueError
-        for n, page in enumerate(pages, 1):
-            if page["pdf_page"] != n or not isinstance(page["lines"], list):
-                raise ValueError
-            if any(not isinstance(row["text"], str) for row in page["lines"]):
-                raise ValueError
-        return len(pages)
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError(f"поврежден dump.json задания {jid}") from exc
-
-
 def _verify_contents(tar, members, root, jobs):
+    from . import reports
     files = _check_jobs(members, root, jobs)
     prefix = root + "/jobs/"
-    dumps, required, approved = {}, {}, {}
+    dumps, exports, approved = {}, {}, {}
     empty = {m.name[len(prefix):] for m in members if m.name.startswith(prefix) and m.isfile() and not m.size}
     for m in members:
         if m.name == root + "/settings.json":
@@ -520,8 +517,6 @@ def _verify_contents(tar, members, root, jobs):
                     h.update(chunk)
             if h.hexdigest() != job["source_sha256"]:
                 raise ValueError(f"поврежден исходник задания {jid}")
-        if name == "dump.json" and job["status"] == "done":
-            dumps[jid] = _dump_pages(tar, m, jid)
         if name == "state.json" and job["status"] == "done":
             with tar.extractfile(m) as fh:
                 state = json.load(fh)
@@ -531,9 +526,17 @@ def _verify_contents(tar, members, root, jobs):
             if any(f"{jid}/{fn}" in empty for fn in outputs.values()):
                 raise ValueError(f"в архиве пустой файл отчета задания {jid}")
             if state.get("report_base"):
-                required[jid] = state.get("pages")
-            if job.get("wf_state") in ("approved", "signed"):
-                from . import reports
+                if f"{jid}/dump.json" not in files:
+                    raise ValueError(f"отсутствует dump.json задания {jid}")
+                dumps[f"{prefix}{jid}/dump.json"] = reports.dump_requirements(state)
+                if state["verify"].get("ok") and not outputs.get("docx"):
+                    raise ValueError(f"нет отчета DOCX задания {jid}")
+            if not job.get("wf_digest") or not reports.locked(job):
+                for kind, fn in outputs.items():
+                    expected = state.get("output_sha256", {}).get(kind)
+                    if expected or kind in ("docx", "docx_review"):
+                        exports[f"{prefix}{jid}/{fn}"] = (kind, expected)
+            if reports.locked(job):
                 # Согласования до появления контрольных сумм не имеют исходного отпечатка.
                 if job.get("wf_digest"):
                     if reports.dirty(job):
@@ -542,25 +545,34 @@ def _verify_contents(tar, members, root, jobs):
                 elif job.get("source_sha256") and "wf_digest" in job:
                     raise ValueError(f"отсутствует контрольная сумма согласованного отчета задания {jid}")
 
-    for jid, pages in required.items():
-        if jid not in dumps or (pages is not None and dumps[jid] != pages):
-            raise ValueError(f"отсутствует или неполон dump.json задания {jid}")
-    if approved:
-        # Читаем содержимое именно упакованных выгрузок, по порядку в gzip.
-        # Храним только контрольные суммы, без всех состояний и документов в памяти.
-        hashes = {f"{prefix}{jid}/{name}": None for jid, (_, names) in approved.items() for name in names}
-        for m in members:
-            if m.name in hashes:
-                h = hashlib.sha256()
-                with tar.extractfile(m) as fh:
-                    for chunk in iter(lambda: fh.read(1 << 20), b""):
-                        h.update(chunk)
-                hashes[m.name] = h.digest()
-        for jid, (digest, names) in approved.items():
-            for name in names:
-                digest.update(hashes[f"{prefix}{jid}/{name}"])
-            if digest.hexdigest() != jobs[jid]["wf_digest"]:
-                raise ValueError(f"изменен согласованный отчет задания {jid}")
+    # Второй проход в порядке архива. В один момент нужен только один старый DOCX
+    # или извлеченный текст одного задания, остальные файлы сверяем по блокам.
+    hashes = {f"{prefix}{jid}/{name}": None for jid, (_, names) in approved.items() for name in names}
+    for m in members:
+        if m.name not in hashes and m.name not in dumps and m.name not in exports:
+            continue
+        try:
+            with tar.extractfile(m) as fh:
+                if m.name in dumps:
+                    reports.check_dump(fh, dumps[m.name])
+                elif m.name in hashes:
+                    hashes[m.name] = reports.stream_digest(fh)
+                else:
+                    kind, expected = exports[m.name]
+                    if expected:
+                        reports.check_export(fh, kind, expected)
+                    else:
+                        with tempfile.SpooledTemporaryFile(max_size=2**20) as file:
+                            shutil.copyfileobj(fh, file)
+                            file.seek(0)
+                            reports.check_export(file, kind, None)
+        except reports.Conflict as exc:
+            raise ValueError(f"{m.name}: {exc}") from exc
+    for jid, (digest, names) in approved.items():
+        for name in names:
+            digest.update(hashes[f"{prefix}{jid}/{name}"])
+        if digest.hexdigest() != jobs[jid]["wf_digest"]:
+            raise ValueError(f"изменен согласованный отчет задания {jid}")
 
 
 def _verify_tar(path, res):

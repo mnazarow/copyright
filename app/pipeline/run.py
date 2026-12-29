@@ -396,6 +396,8 @@ def build_report(job_dir, state, st, log):
         except Exception as e:  # noqa
             log(f"Правки в исходном Word не созданы: {e}")
     office.checked_source(job_dir, state)
+    from .. import reports
+    reports.record_integrity(job_dir, state, files)
     ver["files"] = files
     ver["count"] = len(fl)
     return ver

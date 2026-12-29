@@ -82,6 +82,12 @@ def scan_layout_hint(f):
             and f.get("rule") in ("list_end", "designation_break", "line_break"))
 
 
+def list_sign(f, quote, ops):
+    """Сверка с учетом верстки безопасна только для замены самого последнего знака."""
+    return (f.get("rule") == "list_end" and quote.endswith(".") and
+            ops == [{"start": len(quote) - 1, "old": ".", "new": ";"}])
+
+
 def explanation(f):
     """Текст примечания Word и заметки InDesign с пунктуацией самой цитаты."""
     text = f"{(f.get('type') or '').rstrip('.')}. "
