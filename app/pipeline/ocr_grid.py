@@ -6,6 +6,9 @@ import pymupdf
 
 # Бинарная маска нужна только для разметки, текст распознается по оригиналу.
 _INK = bytes([1] * 174 + [0] * 82)
+# У сглаженной линейки край светлее середины. Для длинных непрерывных
+# штрихов допускаем светло-серые пиксели, не меняя порог для букв.
+_RULE = bytes([1] * 192 + [0] * 64)
 
 
 def _groups(indices):
@@ -83,8 +86,9 @@ def margins(page, table) -> list[pymupdf.Rect]:
     scale = min(2, 2000 / extent)
     pic = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY)
     w, h = pic.width, pic.height
-    mask = pic.samples.translate(_INK)
-    ink = bytearray(mask)
+    samples = pic.samples
+    mask = samples.translate(_RULE)
+    ink = bytearray(samples.translate(_INK))
     # Убираем линейки только из маски. Вертикальные границы нужны,
     # чтобы подписи соседних ячеек штампа не сливались в одну строку.
     rule = re.compile(b"\x01{26,}")
@@ -128,3 +132,22 @@ def margins(page, table) -> list[pymupdf.Rect]:
                     rects.append(pymupdf.Rect(left, top, right, end + 1) / scale)
             start = x
     return sorted(rects, key=lambda r: (r.y0, r.x0))
+
+
+def clear_borders(pix):
+    """Убрать из серого фрагмента для OCR боковые линейки, попавшие в отступ."""
+    w, h = pix.width, pix.height
+    limit = min(h // 6, w // 4)
+    if pix.n != 1 or not limit:
+        return
+    mask = pix.samples.translate(_RULE)
+    # Останавливаемся на первом просвете. Штрихи внутри строки и буквы,
+    # не доходящие до верхней или нижней кромки, остаются нетронуты.
+    for start, step in ((0, 1), (w - 1, -1)):
+        for i in range(limit + 1):
+            column = start + step * i
+            if 0 in mask[column::w]:
+                if i:
+                    left = pix.x if start == 0 else pix.x + w - i
+                    pix.set_rect(pymupdf.IRect(left, pix.y, left + i, pix.y + h), (255,))
+                break

@@ -34,15 +34,22 @@ UNIT_RX = "|".join(f"(?P<u{i}>{rx})" for i, (_, rx) in enumerate(UNITS))
 
 
 _CYR, _LAT = re.compile(r"[А-Яа-яЁё]"), re.compile(r"[A-Za-z]")
+_CODE_SIGNS = str.maketrans("–−,", "--.")
+_CODE_WRAP = re.compile(r"(?<![\w./–−-])([A-ZА-ЯЁ][A-ZА-ЯЁ0-9./–−-]{1,37}[–−-])[^\S\n]*\n[^\S\n]*(?=\d)")
 # Сначала защищаем обозначения. В «SPL-1010 В комплекте» нет напряжения 1010 В.
 _REFERENCE = re.compile(
-    r"(?<![\w./-])(?:"
-    r"(?:(?i:поз|pos|item|no)(?:\.\s*|\s+)|№\s*)(?P<position>\d+)(?![.,]\d)|"
-    r"(?P<prefix>DN|PN|ГОСТ|GOST|DIN|ISO|IEC|ТУ|TU)\s*(?P<number>\d+(?:[.–-]\d+)*)|"
-    r'(?P<thread>G\s*\d+(?:/\d+|(?=\s*[″"])))|'
-    r"(?=[\w./-]{0,39}[A-ZА-ЯЁ])(?=[\w./-]{0,39}\d)"
-    r"[A-Za-zА-Яа-яЁё](?:[\w./-]|(?<=\d),(?=\d)){0,38}[A-Za-zА-Яа-яЁё0-9]"
-    r")(?![\w/-])"
+    r"(?<![\w./–−-])(?:"
+    r"(?:(?i:поз|pos|item|no)(?:\.\s*|\s+)|№\s*)(?P<position>\d+(?:\.\d+)*)(?![.,]\d)|"
+    # В номерах стандартов сохраняем и ошибочные буквы OCR. Иначе «12.1.03О-81»
+    # и «12.1.03I-81» превращаются в одинаковое «12.1» и отдельно стоящий год.
+    r"(?P<prefix>DN|PN|(?:ГОСТ|GOST)(?:\s+[РR])?|DIN|ISO|IEC|(?:ТУ|TU)(?:\s+(?:РФ|RF))?)\s*"
+    r"(?P<number>\d[а-яА-ЯёЁa-zA-Z0-9]*(?:(?:[./]|(?<=\d),(?=\d)|[–−-](?:\s+(?=\d))?)[а-яА-ЯёЁa-zA-Z0-9]+)*)|"
+    r'G\s*(?P<thread>\d+(?:[^\S\n]+\d+/\d+|/\d+|(?=\s*[″"])))|'
+    # В диапазоне «10 В–20 В» сочетание «В–20» не является артикулом.
+    rf"(?<!°)(?<!°{SPACE})(?!(?<=\d{SPACE})(?:{UNIT_RX})[–−-]\d)"
+    r"(?=[\w./–−-]{0,39}[A-ZА-ЯЁ])(?=[\w./–−-]{0,39}\d)"
+    r"[A-Za-zА-Яа-яЁё](?:[\w./–−-]|(?<=\d),(?=\d)){0,38}[A-Za-zА-Яа-яЁё0-9]"
+    r")(?![\w/–−-])"
 )
 _DIMENSION_X = re.compile(r"(?<=\d)[xXхХ](?=\d+(?:[.,]\d+)?(?:[xXхХ×]\d+(?:[.,]\d+)?){0,2}\s*(?:мм|см|м|mm|cm|m)\b)")
 
@@ -85,18 +92,21 @@ def _blank(text, spans):
 
 def extract(text, lang):
     """→ (значения с единицами, числа без единиц, обозначения) — счетчики."""
-    text = text.replace("‑", "-").replace("‐", "-")
+    text = _CODE_WRAP.sub(r"\1", text.replace("‑", "-").replace("‐", "-"))
     models, plain, refs = Counter(), Counter(), []
     for m in _REFERENCE.finditer(text):
         if m["position"]:
-            plain[m["position"]] += 1
+            # Номер подпункта нельзя уравнивать с десятичной дробью.
+            # Сохраняем точки и при выводе в русской версии отчёта.
+            position = m["position"]
+            plain["№ " + position if "." in position else position] += 1
         elif m["prefix"]:
-            prefix = {"ГОСТ": "GOST", "ТУ": "TU"}.get(m["prefix"], m["prefix"])
-            models[prefix + m["number"].replace("–", "-")] += 1
+            prefix = m["prefix"].replace("ГОСТ", "GOST").replace("ТУ", "TU").replace("РФ", "RF").replace("Р", "R")
+            models[anorm(prefix + m["number"].translate(_CODE_SIGNS))] += 1
         elif m["thread"]:
-            models[anorm(m[0])] += 1
+            models["G" + re.sub(r"\s+", " ", m["thread"])] += 1
         else:
-            models[anorm(m[0].replace(",", "."))] += 1
+            models[anorm(m[0].translate(_CODE_SIGNS))] += 1
         refs.append(m.span())
     text = _DIMENSION_X.sub("×", _blank(text, refs))
     num = NUM_RU if lang == "ru" else NUM_EN
@@ -162,8 +172,10 @@ def _compare(a, b, ja, jb):
             oa, ob = diff(ea[i], eb[i])
             totals[kind + "_a"] += sum(ea[i].values())
             if oa or ob:
-                rows.append({"page": page, "kind": kind, "only_a": [_fmt(x, la) for x in oa][:40],
-                             "only_b": [_fmt(x, lb) for x in ob][:40]})
+                # Ограничиваем ширину одной строки, сохраняя все позиции в отчёте и CSV.
+                for start in range(0, max(len(oa), len(ob)), 40):
+                    rows.append({"page": page, "kind": kind, "only_a": [_fmt(x, la) for x in oa[start:start + 40]],
+                                 "only_b": [_fmt(x, lb) for x in ob[start:start + 40]]})
                 totals[kind] += len(oa) + len(ob)
     labels = {"units": "значения с единицами", "models": "обозначения изделий", "numbers": "числа"}
     for r in rows:

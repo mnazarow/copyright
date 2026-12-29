@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pymupdf
 
-from app.pipeline.ocr_grid import grid, margins
+from app.pipeline.ocr_grid import clear_borders, grid, margins
 
 
 def table(page):
@@ -102,3 +102,50 @@ def test_stamp_recovers_two_rows_alongside_a_single_centered_label():
         assert len(boxes) == 3
         for box, (x, y) in zip(boxes, [(45, 477), (185, 483), (45, 488)]):
             assert box.contains(pymupdf.Point(x, y))
+
+
+def test_antialiased_vertical_rule_does_not_enlarge_label_in_stamp():
+    # Светлая кромка на пару тонов темнеет в пределах ячейки. Если
+    # принять её фрагмент за букву, рамка захватит всю высоту ячейки.
+    pic = pymupdf.Pixmap(pymupdf.csGRAY, (0, 0, 300, 600), False)
+    pic.clear_with(255)
+    pic.set_rect((90, 465, 93, 575), (0,))
+    pic.set_rect((89, 465, 90, 575), (180,))
+    pic.set_rect((89, 495, 90, 515), (170,))
+    for x in (45, 54, 63, 72):
+        pic.set_rect((x, 498, x + 5, 512), (20,))
+    page = SimpleNamespace(rect=pymupdf.Rect(0, 0, 150, 300), get_pixmap=lambda **kwargs: pic)
+    assert margins(page, [pymupdf.Rect(20, 50, 130, 200)]) == [pymupdf.Rect(22.5, 249, 38.5, 256)]
+
+
+def test_clip_cleanup_removes_only_continuous_edges_and_keeps_adjacent_strokes():
+    pic = pymupdf.Pixmap(pymupdf.csGRAY, (50, 60, 110, 90), False)
+    pic.clear_with(255)
+    pic.set_rect((52, 61, 54, 89), (0,))   # буква вплотную к левой рамке
+    pic.set_rect((106, 60, 107, 90), (0,))  # штрих за просветом
+    original = pic.samples
+    pic.set_rect((50, 60, 52, 90), (100,))
+    pic.set_rect((109, 60, 110, 90), (0,))
+    clear_borders(pic)
+    assert pic.samples == original
+
+
+def test_clip_cleanup_keeps_solid_fill_and_unframed_labels():
+    pic = pymupdf.Pixmap(pymupdf.csGRAY, (0, 0, 20, 36), False)
+    pic.clear_with(0)
+    clear_borders(pic)
+    assert pic.samples == b"\0" * (20 * 36)
+    pic.set_rect((0, 0, 20, 1), (255,))
+    before = pic.samples
+    clear_borders(pic)
+    assert pic.samples == before
+
+
+def test_clip_cleanup_skips_tiny_or_color_images():
+    for cs, width in ((pymupdf.csGRAY, 3), (pymupdf.csRGB, 20)):
+        pic = pymupdf.Pixmap(cs, (0, 0, width, 36), False)
+        pic.clear_with(255)
+        pic.set_rect((0, 0, 1, 36), (0,) * pic.n)
+        before = pic.samples
+        clear_borders(pic)
+        assert pic.samples == before

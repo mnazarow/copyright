@@ -15,6 +15,7 @@ import re
 from . import analytics, batch, core, reports
 from .pipeline.autofix import STD, _in_code
 from .pipeline.common import PairCache, norm, safe_dpi
+from .pipeline.numbers import UNIT
 from .pipeline.preflight import has_text
 
 SKIP_RULES = ("batch", "candidate")
@@ -44,6 +45,8 @@ def page_texts(jid, *, headers=True, state=None):
 
 
 SPACE_RULES = ("dspace", "dot", "digitword", "unit", "equals", "times", "pct", "thousands", "mwc", "degree", "range")
+_CODE_DASHES = str.maketrans("‐‑–−", "----")
+_RANGE_START = re.compile(rf"\d\s*(?:{UNIT})-$")
 
 
 def still_there(f, raw, normed, flat=None):
@@ -66,10 +69,16 @@ def still_there(f, raw, normed, flat=None):
             return False
         flat = flat if flat is not None else re.sub(r"[ \t]+", " ", raw)
         needle = re.escape(re.sub(r"[ \t]+", " ", bad))
-        bounded = rf"(?<!\w)(?<!\d[.,])(?<![^\W\d_][-‑/]){needle}(?!\w|[./‑-]\w|,\d)"
+        measurement = bad[0].isdigit() and f.get("rule") in (*SPACE_RULES, "decimal")
+        left = "" if measurement else r"(?<![^\W\d_][‐‑–−/-])"
+        bounded = rf"(?<!\w)(?<!\d[.,]){left}{needle}(?!\w|[./‐‑–−-]\w|,\d)"
         for m in re.finditer(bounded, flat, 0 if exact else re.IGNORECASE):
-            if bad[0].isdigit() and _in_code(flat, m.start()):
-                continue
+            # «Артикул 5мм» не подтверждает ошибку в единицах, но замечание
+            # о смешении алфавитов в самом артикуле «30X13» остаётся актуальным.
+            if measurement:
+                before = flat[max(0, m.start() - 96):m.start()].translate(_CODE_DASHES)
+                if _in_code(before, len(before)) and not _RANGE_START.search(before):
+                    continue
             if f.get("rule") == "range" and STD.search(flat[max(0, m.start() - 32):m.start()]):
                 continue
             return True

@@ -107,9 +107,72 @@ def test_stamp_keeps_confirmed_short_values_and_rejects_noise(monkeypatch):
         labels = {i: ("Наименование", 91) for i in range(3)}
         first = {0: ("П", 72), 1: ("1", 85), 2: ("1", 85), 3: ("O", 83), 4: ("№", 91)}
         second = {0: ("[7", 45), 1: ("1", 85), 2: ("1", 85), 3: ("0", 46)}
-        monkeypatch.setattr(ocr, "_read", Mock(side_effect=[labels, labels, first, second, {0: ("П", 88)}]))
+        monkeypatch.setattr(ocr, "_read", Mock(side_effect=[labels, labels, first, second, {0: ("П", 88)}, {}, {}]))
         rows = ocr.refine(page, {"has_image": True}, [])
         assert [r["text"] for r in rows] == ["Наименование"] * 3 + ["П", "1", "1"]
+
+
+def test_stamp_uses_reliable_terms_from_different_cells_and_whole_readings():
+    a = {0: ("Обозначения насоса", 90), 1: ("Обозначения клапана", 88), 2: ("Насоса", 57)}
+    b = {0: ("Обозначения насоса", 92), 1: ("Обозначения клапана", 65), 2: ("Насоса", 88)}
+    terms = ocr._repeated_terms([a, b])
+    assert terms == {"обозначения"}
+    assert ocr._stamp_choice([("Одозначения", 83), ("Обозначения", 79)], terms) == "Обозначения"
+    assert ocr._stamp_choice([("Обозначения А8", 86), ("Обозначения А3", 89)], terms) == "Обозначения А3"
+    assert ocr._stamp_choice([("Обозначения", 41)], terms) is None
+    assert ocr._stamp_choice([("О", 90), ("0", 72), ("0", 83)], terms) == "0"
+    assert ocr._stamp_choice([("О", 90), ("0", 72)] * 2, terms) is None
+
+
+def test_stamp_uses_clean_copies_and_retains_rows_after_timeout(monkeypatch):
+    with pdf.open() as doc:
+        page = doc.new_page()
+        page.draw_rect((30, 40, 34, 46), fill=(0,))
+        stamp = [pdf.Rect(20, 40, 65, 46)]
+        original = page.get_pixmap().samples
+        output = Mock(stdout="5\t1\t1\t1\t1\t1\t10\t5\t50\t10\t87\tРазраб.".encode())
+        engine = Mock(side_effect=[output, output, subprocess.TimeoutExpired("tesseract", 12)])
+        monkeypatch.setattr(subprocess, "run", engine)
+        assert list(ocr._captions(page.get_displaylist(), stamp)) == [(stamp[0], "Разраб.")]
+        assert engine.call_count == 3 and page.get_pixmap().samples == original
+
+
+@pytest.mark.parametrize("failed", [26, 24, 32, None])
+def test_late_vector_failure_or_missing_symbols_preserves_legible_rows(monkeypatch, failed):
+    boxes = [pdf.Rect(10, y, 56, y + 6) for y in (40, 60, 80)]
+    symbols = [pdf.Rect(10, 100, 14, 106)] if failed else []
+    monkeypatch.setattr(ocr, "_contours", lambda *_: (None, boxes, symbols, []))
+    calls = []
+
+    def read(display, boxes, size, language, symbols=False):
+        calls.append(size)
+        if size == failed:
+            raise subprocess.TimeoutExpired("tesseract", 12)
+        return {i: ("PI" if symbols else f"Насос {i}", 70) for i in range(len(boxes))}
+
+    monkeypatch.setattr(ocr, "_read", read)
+    rows = ocr.refine(Mock(rotation=0), {"has_image": False}, [_row(5)])
+    expected = ["Проверить насос", "Насос 0", "Насос 1", "Насос 2"]
+    if failed == 26:  # отдельная проверка условного знака всё ещё доступна
+        expected.append("PI")
+    assert [r["text"] for r in rows] == expected
+    assert not failed or failed in calls
+
+
+def test_disputed_case_and_punctuation_require_a_better_whole_reading(monkeypatch):
+    best = ["‘Насос А1", "Фильтр,", "Из (Сети)", "‘Насос А3", "Грязевик,", "‘Бак’", "Клапан,"]
+    second = ["Насос А!", "Фильтр.", "Из (сети)", "Насос А8", "Грязевик", "Бак", "Клапан,"]
+    close = ["Насос А1", "Фильтр", "Из (сети)", "Насос А8", "Грязевик", "Бак", "Клапан"]
+    attempts = [{i: (s, score) for i, s in enumerate(items)}
+                for items, score in [(best, 84), (second, 67), (close, 90)]]
+    attempts[-1][4] = ("Грязевик", 85)
+    read = Mock(side_effect=attempts)
+    monkeypatch.setattr(ocr, "_read", read)
+    assert [t for _, t in ocr._labels(None, range(len(best)), False)] == [
+        "Насос А1", "Фильтр", "Из (сети)", "‘Насос А3", "Грязевик,", "‘Бак’", "Клапан,"]
+    assert read.call_count == 3
+    read.side_effect = [*attempts[:2], OSError()]
+    assert [t for _, t in ocr._labels(None, range(len(best)), False)] == best
 
 
 def test_same_ink_only_confirms_unambiguous_repeated_code(monkeypatch):

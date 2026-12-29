@@ -1,16 +1,18 @@
 """Дополнительное чтение мелких подписей чертежей в координатах исходного PDF."""
 import re
 import subprocess
-from collections import defaultdict
+from collections import Counter, defaultdict
+from contextlib import suppress
 
 import pymupdf as pdf
 
-from . import ocr_grid
+from . import ocr_contours, ocr_grid
 
 # Ограничиваем работу на сложных чертежах. Повышаем разрешение отдельных
 # строк, не создавая многогигабайтное изображение всей страницы.
 _MAX_ROWS = 200
 _MAX_ASPECT = 55
+_OCR_ERRORS = (OSError, subprocess.SubprocessError, RuntimeError, TypeError, ValueError)
 _CODE = re.compile(r"(?<!\w)(?:[А-ЯЁA-Za-zа-яё]{1,4}\d+|\d+[xх])\b")
 _ORDINAL = re.compile(r"(?<!\S)[/|!\[Il]{1,3}(?=-(?:ю|я|й|е|го|му|ая|ой|ые)\b)")
 
@@ -62,7 +64,7 @@ def _contours(page, scratch):
     return layer.get_displaylist(), labels, marks, sorted((r for r, _ in ink), key=lambda r: r.x0)
 
 
-def _strip(display, boxes, size):
+def _strip(display, boxes, size, clean=False):
     """Один лист для одного вызова Tesseract. Каждая строка в своей полосе."""
     width = int(size * (2 + max(r.width / r.height for r in boxes))) + 4
     stride = size * 2
@@ -73,16 +75,18 @@ def _strip(display, boxes, size):
         scale = size / r.height
         pix = display.get_pixmap(matrix=pdf.Matrix(scale, scale), colorspace=pdf.csGRAY,
                                  clip=r + (-pad, -pad, pad, pad))
+        if clean:
+            ocr_grid.clear_borders(pix)
         pix.set_origin(size, i * stride + size // 3)
         sheet.copy(pix, pix.irect)
     return sheet.tobytes()
 
 
-def _read(display, boxes, size, lang, symbols=False):
+def _read(display, boxes, size, lang, symbols=False, clean=False):
     args = ["tesseract", "stdin", "stdout", "-l", lang, "--psm", "6"]
     if symbols:
         args.extend(["-c", "tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"])
-    result = subprocess.run([*args, "tsv"], input=_strip(display, boxes, size),
+    result = subprocess.run([*args, "tsv"], input=_strip(display, boxes, size, clean),
                             capture_output=True, timeout=12, check=True)
     rows = defaultdict(list)
     for row in result.stdout.decode().splitlines():
@@ -94,20 +98,68 @@ def _read(display, boxes, size, lang, symbols=False):
             for i, words in rows.items()}
 
 
-def _choose(options):
+def _choose(options, terms=None):
     # Код с явно распознанными цифрами предпочтительнее нечитаемой
     # пунктуации. Никогда не достраиваем недостающие знаки по догадке.
     def quality(pair):
         text, score = pair
         if _CODE.search(text):
             score += 10
-        if sum(candidate == text for candidate, _ in options) > 1:
+        if terms is not None:
+            # Сравниваем целые чтения, не составляем новую строку по словам.
+            # Поддержка слов из других ячеек разрешает близкие оценки OCR.
+            words = _words(text)
+            if words and words <= terms:
+                score += 7
+        elif sum(candidate == text for candidate, _ in options) > 1:
             score += 2
         if re.search(r"[а-яё]", text) and re.search(r"[a-z]|\d[а-яё]{2,}", text):
             score -= 12
         return score
 
     return max(options, key=quality)
+
+
+def _words(text):
+    return set(re.findall(r"\b[а-яё]{5,}\b", text.lower()))
+
+
+def _repeated_terms(attempts):
+    """Слово надёжно прочитано хотя бы в двух разных строках листа."""
+    by_line = defaultdict(Counter)
+    for attempt in attempts:
+        for i, (text, score) in attempt.items():
+            if score >= 60:
+                by_line[i].update(_words(text))
+    counts = Counter(word for row in by_line.values() for word, hits in row.items() if hits >= 2)
+    return {word for word, count in counts.items() if count >= 2}
+
+
+def _stamp_choice(readings, terms):
+    # Одна буква, даже с высокой оценкой, легко оказывается фрагментом
+    # рамки. Сначала сверяем независимые чтения коротких значений.
+    short = Counter(text for text, score in readings if score >= 60 and re.fullmatch("[А-ЯЁA-Z0-9]{1,2}", text))
+    text, score = _choose(readings, terms)
+    if len(re.findall(r"\w", text)) < 3:
+        confirmed = [value for value, votes in short.items() if votes >= 2]
+        if len(confirmed) == 1:
+            return confirmed[0]
+        return None
+    return text if score >= 45 else None
+
+
+def _captions(display, boxes):
+    # Штамп и легенда: оставляем проход по оригиналу. Дополнительно
+    # убираем сплошные боковые линейки только на временных изображениях.
+    attempts = [_read(display, boxes, 20, "rus")]
+    with suppress(*_OCR_ERRORS):
+        for size, lang in [(17, "rus+eng"), (18, "rus"), (23, "rus"), (26, "rus")]:
+            attempts.append(_read(display, boxes, size, lang, clean=True))
+    terms = _repeated_terms(attempts)
+    for i, box in enumerate(boxes):
+        text = _stamp_choice([a.get(i, ("", -1)) for a in attempts], terms)
+        if text:
+            yield box, text
 
 
 def _last_ink(display, line, ink):
@@ -171,13 +223,29 @@ def _ordinal(box, text, ink):
     return text
 
 
-def _labels(display, boxes, vector, stamp=False):
+def _disputed_variant(text, readings):
+    # Есть разногласие о знаке на краю подписи или о регистре. Предполагаемый
+    # вариант не выдаём без независимого распознавания всей строки.
+    if (text.startswith("‘") and "’" not in text
+            and any(s and not s.startswith("‘") for s, _ in readings)):
+        return text[1:]
+    if text.endswith(",") and any(s.rstrip(".") == text[:-1] for s, _ in readings):
+        return text[:-1]
+    for s, _ in readings:
+        if s != text and s.lower() == text.lower():
+            return s
+    return None
+
+
+def _labels(display, boxes, vector):
     attempts = [_read(display, boxes, 17 if vector else 19, "rus+eng"), _read(display, boxes, 20, "rus")]
-    if vector:
-        attempts.append(_read(display, boxes, 26, "rus"))
-    if stamp:
-        attempts.append(_read(display, boxes, 24, "rus"))
     retry = None
+    if vector:
+        try:
+            attempts.append(_read(display, boxes, 26, "rus"))
+        except _OCR_ERRORS:
+            retry = {}
+    details = None
     for i, box in enumerate(boxes):
         readings = [a.get(i, ("", -1)) for a in attempts]
         text, score = _choose(readings)
@@ -186,11 +254,21 @@ def _labels(display, boxes, vector, stamp=False):
         # для сомнительных строк. Уверенные результаты сохраняем.
         if vector and score < 80:
             if retry is None:
-                retry = _read(display, boxes, 24, "rus")
-            text, score = _choose([*readings, retry.get(i, ("", -1))])
-        short = (stamp and re.fullmatch(r"[А-ЯЁA-Z0-9]{1,2}", text)
-                 and sum(s == text and conf >= 60 for s, conf in readings) >= 2)
-        if short or (score >= 45 and len(re.findall(r"\w", text)) >= 3):
+                retry = {}
+                with suppress(*_OCR_ERRORS):
+                    retry = _read(display, boxes, 24, "rus")
+            readings.append(retry.get(i, ("", -1)))
+            text, score = _choose(readings)
+        if score >= 45 and len(re.findall(r"\w", text)) >= 3:
+            variant = _disputed_variant(text, readings)
+            if variant:
+                if details is None:
+                    details = {}
+                    with suppress(*_OCR_ERRORS):
+                        details = _read(display, boxes, 28, "rus+eng")
+                confirmed, confidence = details.get(i, ("", -1))
+                if confirmed == variant and confidence >= max(80, score + 2):
+                    text = confirmed
             yield box, text
 
 
@@ -253,12 +331,15 @@ def refine(page, original, lines):
                 return lines
             if vector:
                 found = list(_confirm_codes(display, found, ink))
-            else:
-                extra = [r for r in ocr_grid.margins(page, boxes) if 0 < r.width <= r.height * _MAX_ASPECT]
-                if 0 < len(extra) <= _MAX_ROWS - len(boxes):
-                    found.extend(_labels(display, extra, False, stamp=True))
-            if 0 < len(symbols) <= _MAX_ROWS:
-                found.extend(_symbols(display, symbols))
+                found = ocr_contours.settle(display, found, ink, _read, _last_ink)
+            # Отказ дополнительной проверки не отменяет успешно прочитанные строки.
+            with suppress(*_OCR_ERRORS):
+                if not vector:
+                    extra = [r for r in ocr_grid.margins(page, boxes) if 0 < r.width <= r.height * _MAX_ASPECT]
+                    if 0 < len(extra) <= _MAX_ROWS - len(boxes):
+                        found.extend(_captions(display, extra))
+                elif 0 < len(symbols) <= _MAX_ROWS:
+                    found.extend(_symbols(display, symbols))
             return _merge(lines, found)
-    except (OSError, subprocess.SubprocessError, RuntimeError, TypeError, ValueError):
+    except _OCR_ERRORS:
         return lines

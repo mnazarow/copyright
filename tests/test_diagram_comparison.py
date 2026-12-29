@@ -102,3 +102,95 @@ def test_unchanged_model_after_label_and_missing_measurement(storage):
     assert compare.still_there({"bad": "Насос SPL", "rule": "brand"}, "Насос  SPL", "насосspl")
     a, b = version(body("Сталь 30Х13")), version(body("Steel 30X14"))
     assert list(langcmp.rows_csv(langcmp.compare(a, b)))[1] == [1, "обозначения изделий", "30X13", "30X14"]
+
+
+@pytest.mark.parametrize("ru, en, canonical", [
+    ("ТУ РФ 27.51.25-010-\n56153885-2018", "TU RF 27.51.25-010-56153885-2018", "TURF27.51.25-010-56153885-2018"),
+    ("ГОСТ Р 12.1.030−81", "GOST R 12.1.030-81", "GOSTR12.1.030-81"),
+    ("ГОСТ 12.1.03О-81", "GOST 12.1.03O-81", "GOST12.1.03O-81"),
+    ("SPL–1010", "SPL-1010", "SPL-1010"),
+    ("SPL−1010", "SPL-1010", "SPL-1010"),
+])
+def test_whole_designation_survives_line_breaks_and_ocr_dashes(ru, en, canonical):
+    expected = ({("-15", "°C"): 1}, {}, {canonical: 1})
+    assert langcmp.extract(f"{ru} В комплекте. −15 °С", "ru") == expected
+    assert langcmp.extract(f"{en}. Temperature −15 °C", "en") == expected
+
+
+@pytest.mark.parametrize("first, second", [
+    ("ТУ 27.51.25-010-5615388O-2018", "TU 27.51.25-010-5615388I-2018"),
+    ("ГОСТ Р 12.1.030-81", "GOST R 12.1.031-81"),
+    ("ГОСТ 12.1.03О-81", "GOST 12.1.030-81"),
+    ("DN 5O", "DN 5I"), ("DN20.A1", "DN20.A2"),
+    ("SPL–1010", "ABC–1010"), ("SPL-1O1O", "SPL-1010"),
+])
+def test_different_or_corrupt_codes_never_collapse_to_shared_prefix(first, second):
+    a, b = langcmp.extract(first, "ru"), langcmp.extract(second, "en")
+    assert not (a[0] or a[1] or b[0] or b[1])
+    assert a[2] and b[2] and a[2] != b[2]
+
+
+def test_unchanged_digit_first_article_is_not_marked_as_corrected(storage):
+    finding = {"page": 1, "type": "Орфография", "rule": "mixed", "bad": "30X13", "good": "30Х13"}
+    original = body("Артикул 30X13")
+    a, b = version(original, findings=[finding]), version(original)
+    result = compare.compare(a, b)
+    assert not result["fixed"] and result["hidden"] == [{"old": finding}]
+
+
+@pytest.mark.parametrize("dash", ["‐", "–", "−"])
+def test_suffix_after_ocr_dash_belongs_to_article(dash):
+    text = f"Артикул SPL-10{dash}1, код SPL{dash}5мм"
+    assert not compare.still_there({"rule": "mixed", "bad": "SPL-10"}, text, norm(text).lower())
+    assert not compare.still_there({"rule": "unit", "bad": "5мм"}, text, norm(text).lower())
+
+
+@pytest.mark.parametrize("prefix, present", [
+    ("10мм–", True), ("10 мм–", True), ("10 мм-", True), ("SPL-50–", False),
+])
+def test_upper_bound_is_a_measurement_only_in_ranges(prefix, present):
+    text = prefix + "20мм"
+    assert compare.still_there({"rule": "unit", "bad": "20мм"}, text, norm(text).lower()) is present
+
+
+def test_all_codes_are_retained_in_comparison_and_csv(storage):
+    codes_a = [f"QF{i:03}" for i in range(43)]
+    codes_b = [f"QF{i:03}" for i in range(100, 181)]
+    a, b = version(body(" ".join(codes_a))), version(body(" ".join(codes_b)))
+    result = langcmp.compare(a, b)
+    assert result["totals"]["models"] == len(codes_a) + len(codes_b)
+    csv_rows = list(langcmp.rows_csv(result))[1:]
+    for name, column, codes in (("only_a", 2, codes_a), ("only_b", 3, codes_b)):
+        assert [x for row in result["rows"] for x in row[name]] == codes
+        assert [x for row in csv_rows if row[column] for x in row[column].split("; ")] == codes
+
+
+@pytest.mark.parametrize("text, unit", [
+    ("10 В–20 В", "В"), ("10 кВт–20 кВт", "кВт"), ("10 °С–20 °С", "°C"), ("10 MW–20 MW", "МВт"),
+])
+def test_unit_in_range_is_not_an_article_prefix(text, unit):
+    assert langcmp.extract(text, "ru") == ({("10", unit): 1, ("20", unit): 1}, {}, {})
+
+
+def test_precise_thread_and_pressure_ratings():
+    assert langcmp.extract("PN 1,6", "ru") == langcmp.extract("PN1.6", "en") == ({}, {}, {"PN1.6": 1})
+    assert langcmp.extract("PN 1,6", "ru") != langcmp.extract("PN 1,2", "ru")
+    thread = langcmp.extract("G 1\u00a01/2″", "ru")
+    assert thread == langcmp.extract('G1 1/2"', "en") == ({}, {}, {"G1 1/2": 1})
+    assert thread != langcmp.extract("G 11/2″", "ru")
+
+
+def test_split_article_and_nested_position_in_pdf(storage):
+    a = version({"lines": [{"text": text} for text in ("Поз.1.2", "SPL‑", "1010")]})
+    b = version(body("Pos. 1.2 SPL-1010"))
+    c = version(body("Pos. 1.2 ABC-1010"))
+    assert langcmp.compare(a, b)["ok"]
+    assert langcmp.compare(a, c)["totals"]["models"] == 2
+
+
+def test_position_is_not_a_decimal_and_retains_dots_in_csv(storage):
+    a = version(body("Насос поз. 1.2 и поз. 3.2.1"))
+    b = version(body("Pump 1.2, item 3.2.2"))
+    result = langcmp.compare(a, b)
+    assert result["totals"]["numbers"] == 4
+    assert list(langcmp.rows_csv(result))[1] == [1, "числа", "№ 1.2; № 3.2.1", "1.2; № 3.2.2"]
