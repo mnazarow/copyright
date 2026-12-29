@@ -130,7 +130,8 @@ def _check_jobs(members, root, jobs):
 def status():
     try:
         with open(STATUS, encoding="utf-8") as fh:
-            return json.load(fh)
+            value = json.load(fh)
+            return value if isinstance(value, dict) and isinstance(value.get("checks", {}), dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -338,6 +339,7 @@ def _add_tree(tar, root, arc, flt):
     открытого файла. Фильтр применяется ДО открытия файла: открыть и закрыть файл базы (korrektor.db, -wal, -shm)
     нельзя — POSIX снимает при этом блокировки SQLite всего процесса, и запись в базу теряется."""
     root = os.path.abspath(root)
+    added = set()
     for dirpath, dirnames, filenames in os.walk(root):
         rel = os.path.relpath(dirpath, root)
         darc = arc if rel == "." else f"{arc}/{rel}"
@@ -354,8 +356,16 @@ def _add_tree(tar, root, arc, flt):
         for fn in sorted(filenames):
             full, farc = os.path.join(dirpath, fn), f"{darc}/{fn}"
             try:
-                meta = flt(tar.gettarinfo(full, arcname=farc))      # только сведения о файле (lstat), без открытия
-                if meta is None:
+                meta = tar.gettarinfo(full, arcname=farc)         # только сведения о файле (lstat), без открытия
+                if meta is None:                                  # например, сокет
+                    continue
+                if meta.islnk() and meta.linkname not in added:
+                    # tarfile запоминает inode до применения фильтра. Предыдущее имя
+                    # могло быть пропущено, тогда нужна обычная запись с содержимым.
+                    info = os.lstat(full)
+                    tar.inodes.pop((info.st_ino, info.st_dev), None)
+                    meta = tar.gettarinfo(full, arcname=farc)
+                if flt(meta) is None:
                     continue
                 if meta.islnk():                      # жесткие ссылки на исходники демо-заданий
                     tar.addfile(meta)
@@ -373,11 +383,12 @@ def _add_tree(tar, root, arc, flt):
                         tar.addfile(ti, io.BytesIO(data))
                     else:                            # исходные документы и т. п. — не меняются после загрузки
                         tar.addfile(ti, fh)
+                    added.add(farc)
             except (FileNotFoundError, NotADirectoryError):
                 continue                             # файл удалили во время архивации
 
 
-SECRET_ENV = ("KORREKTOR_SECRET", "KORREKTOR_ADMIN_PASSWORD")
+SECRET_ENV = ("KORREKTOR_SECRET", "KORREKTOR_ADMIN_PASSWORD", "KORREKTOR_BACKUP_PASSWORD")
 
 
 def _add_env(tar, encrypted):
@@ -388,7 +399,7 @@ def _add_env(tar, encrypted):
         text = fh.read()
     if not encrypted:
         text = "\n".join(f"# {ln.split('=', 1)[0]}=… (не хранится в незашифрованной копии)"
-                          if ln.split("=", 1)[0].strip() in SECRET_ENV else ln for ln in text.splitlines()) + "\n"
+                          if ln.split("=", 1)[0].strip().removeprefix("export ").strip() in SECRET_ENV else ln for ln in text.splitlines()) + "\n"
     data = text.encode("utf-8")
     ti = tarfile.TarInfo("etc/korrektor.env")
     ti.size, ti.mode, ti.mtime = len(data), 0o600, int(time.time())
@@ -464,10 +475,12 @@ def verify(path, st=None, *, record=True):
     """Проверка целостности копии без восстановления (зашифрованная — расшифровывается во временный файл).
     → словарь: ok, errors, сведения."""
     from . import crypt
-    res = {"ok": False, "errors": [], "file": os.path.basename(path), "size": os.path.getsize(path),
+    path = os.fspath(path)
+    res = {"ok": False, "errors": [], "file": os.path.basename(path), "size": 0,
            "checked": dt.datetime.now().isoformat(timespec="seconds"), "encrypted": crypt.is_encrypted(path)}
     side = path + ".sha256"
     try:
+        res["size"] = os.path.getsize(path)
         if os.path.exists(side):
             res["sha256"] = "совпадает" if _matches(path, side) else "НЕ совпадает"
             if res["sha256"] != "совпадает":
@@ -599,6 +612,12 @@ def _verify_tar(path, res):
                 return
             if len(set(names)) != len(names):
                 raise ValueError("в архиве есть повторяющиеся имена")
+            regular = set()
+            for item in members:
+                if item.islnk() and item.linkname not in regular:
+                    raise ValueError("в архиве есть ссылка без исходного файла")
+                if item.isfile():
+                    regular.add(item.name)
             res["jobs"] = len({n.split("/")[len(root.split("/")) + 1] for n in names
                                if n.startswith(root + "/jobs/") and n.count("/") > root.count("/") + 2})
             res["pages_included"] = any("/pages/" in n for n in names)
@@ -661,6 +680,7 @@ def restore(path, live=True, wait=120, safety_copy=True):
     При любой ошибке на середине все возвращается как было. Ключ подписи сеансов (.secret),
     второй фактор встроенного администратора и состояние копий не трогаются. → словарь с итогом."""
     from . import crypt
+    path = os.fspath(path)
     core._claim_service()
     if not _restoring.acquire(blocking=False):
         raise RuntimeError("восстановление уже выполняется")
@@ -845,9 +865,14 @@ def save_upload(src):
     head = src.read(len(b"KORREKTOR-ENC1\n"))
     src.seek(0)
     _, path = _unique(d, "upload", ".tgz.enc" if head == b"KORREKTOR-ENC1\n" else ".tgz")
+    # Не обрезать и не удалять чужую незавершенную загрузку при совпадении имен.
+    fd = os.open(path + ".part", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         total = 0
-        with open(os.open(path + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as fh:
+        with os.fdopen(fd, "wb") as fh:
+            # Между выбором имени и резервированием .part другая загрузка могла завершиться.
+            if os.path.lexists(path):
+                raise FileExistsError("Архив с таким именем уже загружен")
             for chunk in iter(lambda: src.read(1 << 20), b""):
                 total += len(chunk)
                 if total > MAX_UPLOAD:

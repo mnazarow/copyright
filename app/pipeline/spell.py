@@ -28,8 +28,7 @@ def _candidates(idx):
                 w = m.group(1)
                 if k == 0 and m.start() <= 3 and w[0].islower() and (prev_hyph or i == 0):
                     continue                      # хвост слова после переноса (в т. ч. из другой колонки)
-                if m.end() >= len(text.rstrip()) - 1 and text.rstrip().endswith("-"):
-                    continue                      # начало слова перед переносом
+                # Начало слова непосредственно перед дефисом уже исключено в WORD.
                 if w[0].isupper() and text[:m.start()].strip():
                     continue                      # имя собственное внутри строки (улица, город, марка)
                 if text[m.end():m.end() + 1] == "." and len(w) <= 7:

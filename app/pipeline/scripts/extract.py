@@ -264,10 +264,8 @@ for pno, page in enumerate(doc, 1):
                 seq.append((int(ws[0]), nums))
     for i in range(1, len(seq)):
         (n1, a), (n2, b) = seq[i - 1], seq[i]
-        try:
-            a0, a1, b0, b1 = tofloat(a[0]), tofloat(a[1]), tofloat(b[0]), tofloat(b[1])
-        except ValueError:
-            continue
+        # NUM допускает только десятичные числа со знаком разряда и запятой.
+        a0, a1, b0, b1 = tofloat(a[0]), tofloat(a[1]), tofloat(b[0]), tofloat(b[1])
         same = a0 == b0 and a1 == b1                              # ряд повторен целиком
         gap = b1 > a1 and a1 != b0 and abs(a1 - b0) <= 0.5 * a1     # разрыв или нахлест
         if a0 < a1 and b0 < b1 and (same or gap):
@@ -285,18 +283,17 @@ for p in pages:
             toc.append(m)
     titles = [re.sub(r"[^\w()/«» -]+", "", m.group(1)).strip(" .") for m in toc]
     for m in toc:
-        if m:
-            title = re.sub(r"[^\w()/«» -]+", "", m.group(1)).strip(" .")
-            num = int(m.group(2))
-            if titles.count(title) > 1:
-                continue                      # повторяющийся подзаголовок («Состав блока») не сверяется
-            where = [q for q, t in heads.items() if q != p["pdf_page"] and title.lower()[:25] in t.lower()]
-            if not 1 <= num <= doc.page_count:
-                toc_issues.append({"page": p["pdf_page"], "text": title, "printed": num, "found": where,
-                                   "kind": "страницы нет в файле"})
-            elif where and num not in where:
-                toc_issues.append({"page": p["pdf_page"], "text": title, "printed": num, "found": where,
-                                   "kind": "заголовок найден на других страницах"})
+        title = re.sub(r"[^\w()/«» -]+", "", m.group(1)).strip(" .")
+        num = int(m.group(2))
+        if titles.count(title) > 1:
+            continue                      # повторяющийся подзаголовок («Состав блока») не сверяется
+        where = [q for q, t in heads.items() if q != p["pdf_page"] and title.lower()[:25] in t.lower()]
+        if not 1 <= num <= doc.page_count:
+            toc_issues.append({"page": p["pdf_page"], "text": title, "printed": num, "found": where,
+                               "kind": "страницы нет в файле"})
+        elif where and num not in where:
+            toc_issues.append({"page": p["pdf_page"], "text": title, "printed": num, "found": where,
+                               "kind": "заголовок найден на других страницах"})
     body = " ".join(ln["text"] for ln in p["lines"])
     for m in re.finditer(r"\b(?:см\.|на|в|по)\s+стр\.\s*(\d{1,6})\b", body, re.IGNORECASE):
         page_refs.append({"page": p["pdf_page"], "text": m.group(0), "target": int(m.group(1)),

@@ -278,9 +278,13 @@ def parse_verify(out):
         m = re.match(r"^(PASS|FAIL)\s+(.*?)(?:\s{3}\[(.*)\])?$", line)
         if m:
             checks.append({"ok": m.group(1) == "PASS", "name": m.group(2).strip(), "detail": m.group(3) or ""})
-    m = re.search(r"ПРОВЕРОК: (\d+)/(\d+)", out)
-    return {"checks": checks, "passed": int(m.group(1)) if m else 0, "total": int(m.group(2)) if m else 0,
-            "ok": "ВСЕ ТРЕБОВАНИЯ ВЫПОЛНЕНЫ" in out}
+    # Диагностика содержит фрагменты документа. Только итоговая строка
+    # и согласованные результаты всех проверок подтверждают успех.
+    m = re.search(r"(?m)^ПРОВЕРОК: (\d+)/(\d+) PASS$", out)
+    passed, total = map(int, m.groups()) if m else (0, 0)
+    return {"checks": checks, "passed": passed, "total": total,
+            "ok": passed == total == len(checks) == 25 and all(c["ok"] for c in checks)
+            and out.rstrip().splitlines()[-1] == "ИТОГ: ВСЕ ТРЕБОВАНИЯ ВЫПОЛНЕНЫ"}
 
 
 def report_name(st, name, job_id):
@@ -355,6 +359,7 @@ def build_report(job_dir, state, st, log):
                 "error": "отчет DOCX не собран: " + ((err.strip().splitlines() or ["ошибка сборки"])[-1])[:300]}
     code, out, err = sh([os.path.join(SCRIPTS, "verify.py"), docx, "findings.json", "dump.json"], job_dir)
     ver = parse_verify(out)
+    ver["ok"] = ver["ok"] and code == 0
     with open(os.path.join(job_dir, "verify.log"), "w", encoding="utf-8") as fh:
         fh.write(out + err)
     log(f"Машинная проверка оформления: {ver['passed']}/{ver['total']} " + ("PASS" if ver["ok"] else "— есть нарушения"))
@@ -655,7 +660,7 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
             ai = llm.run(dump, idx, st, extra, log,
                          lambda x: progress(0.45 + 0.35 * x, "ИИ: вычитка смысла по мастер-промпту"),
                          status=status, should_stop=should_stop, report=ai_report)
-        except Cancelled:
+        except (Cancelled, MemoryError):
             raise
         except Exception as e:  # noqa — задание завершается с результатами правил
             _log.exception("проход ИИ")

@@ -120,7 +120,7 @@ def master_prompt():
                 text = fh.read()
             if text.strip():
                 return text
-        except OSError:                                # свой промпт удалили в этот момент — встроенный
+        except (OSError, UnicodeError):                # не удалось прочитать свой промпт — встроенный
             pass
     with open(os.path.join(PROMPT_DIR, files[-1]), encoding="utf-8") as fh:
         return fh.read()
@@ -195,7 +195,7 @@ def context_size(st, system, user, model_max=None):
 
 
 def _keep_alive(v):
-    v = str(v or "30m").strip()
+    v = str(v if v is not None else "").strip() or "30m"
     return int(v) if re.fullmatch(r"-?\d+", v) else v      # «-1» — число (строку без единиц Ollama не примет)
 
 
@@ -336,6 +336,11 @@ def _read_stream(st, resp, acc):
     """Разбор потокового ответа провайдера: текст копится в acc["parts"], время последних данных — в acc["last"]."""
     try:
         _read_packets(st, resp, acc)
+        usage = acc.get("usage", {})
+        if not isinstance(usage, dict) or any(
+                n is not None and (type(n) is not int or n < 0)
+                for n in (usage.get("input_tokens"), usage.get("output_tokens"), usage.get("cached_tokens"))):
+            raise AIError("неверные счетчики токенов сервера модели", "format", retry=True)
     except (AttributeError, TypeError, ValueError, KeyError, IndexError, RecursionError, OverflowError) as exc:
         raise AIError("неверная структура ответа сервера модели", "format", retry=True) from exc
 
@@ -388,10 +393,8 @@ def _read_packets(st, resp, acc):
         if not line:
             continue
         if prov == "ollama":
-            try:
-                obj = json.loads(line)
-            except ValueError:
-                continue
+            # Пропуск битого пакета может превратить неполный ответ в валидный пустой список.
+            obj = json.loads(line)
             if obj.get("error"):
                 raise _stream_error(f"Ollama: {obj['error']}")
             got((obj.get("message") or {}).get("content") or obj.get("response") or "")
@@ -408,12 +411,11 @@ def _read_packets(st, resp, acc):
         payload = line[5:].strip()
         if payload == "[DONE]":
             break
-        try:
-            obj = json.loads(payload)
-        except ValueError:
+        if not payload:
             continue
+        obj = json.loads(payload)
         if not isinstance(obj, dict):
-            continue
+            raise AIError("ожидался объект в потоке модели", "format", retry=True)
         if obj.get("error") or obj.get("type") == "error":
             e = obj.get("error") or {}
             raise _stream_error(e.get("message") if isinstance(e, dict) else str(e),
@@ -483,7 +485,9 @@ def ollama_models(st, timeout=10):
     import httpx
     try:
         r = httpx.get(ollama_root(st) + "/api/tags", timeout=timeout)
-        return [m.get("name") or m.get("model") for m in (r.json().get("models") or [])] if r.status_code == 200 else []
+        models = r.json().get("models") or [] if r.status_code == 200 else []
+        return [name for m in models if isinstance(m, dict)
+                and isinstance(name := m.get("name") or m.get("model"), str) and name.strip()]
     except Exception:  # noqa
         return []
 
@@ -516,10 +520,13 @@ def ollama_info(st, timeout=20):
         raise _http_error(r.status_code, r.content[:4000], r.headers, st)
     try:
         j = r.json()
-    except ValueError:
+        if (not isinstance(j, dict) or not isinstance(j.get("details") or {}, dict)
+                or not isinstance(j.get("model_info") or {}, dict) or not isinstance(j.get("parameters") or "", str)):
+            raise TypeError("неверные параметры модели")
+    except (TypeError, ValueError):
         raise AIError(f"по адресу {root} отвечает не Ollama — проверьте «Адрес API»", "config")
     det, mi = j.get("details") or {}, j.get("model_info") or {}
-    ctx = next((v for k, v in mi.items() if k.endswith(".context_length") and isinstance(v, int)), None)
+    ctx = next((v for k, v in mi.items() if k.endswith(".context_length") and type(v) is int and v > 0), None)
     m = re.search(r"num_ctx\s+(\d+)", j.get("parameters") or "")
     return {"name": model, "family": det.get("family"), "params": det.get("parameter_size"),
             "quant": det.get("quantization_level"), "context": ctx, "modelfile_ctx": int(m.group(1)) if m else None}
@@ -672,15 +679,18 @@ def request(st, system, user, log=None, status=None, should_stop=None, label="з
     log = log or (lambda m: None)
     ctx = ctx if ctx is not None else {}
     if os.environ.get("KORREKTOR_AI_MOCK"):
-        return {"text": mock_answer(user), "finish": "stop", "usage": {}, "first": 0.0, "seconds": 0.0, "chars": 20}
-    for _ in range(4):
+        text = mock_answer(user)
+        return {"text": text, "finish": "stop", "usage": {}, "first": 0.0, "seconds": 0.0, "chars": len(text)}
+    # Каждая из четырех независимых подстроек должна получить попытку запроса.
+    for attempt in range(5):
         try:
             return _request_once(st, system, user, log, status, should_stop, label, ctx)
         except AIError as e:
             what = _adapt(e, st, ctx)
             if not what:
                 raise
-            log(f"ИИ ⚙ {label}: {what} — запрос отправлен заново")
+            if attempt < 4:
+                log(f"ИИ ⚙ {label}: {what} — запрос отправлен заново")
     raise AIError("сервис отклоняет запрос и после подстройки параметров", "badrequest")
 
 
@@ -898,13 +908,13 @@ def parse_json(text):
                 data = json.loads(fix)
             except (ValueError, RecursionError):        # RecursionError — тысячи вложенных скобок в ответе
                 continue
-            if isinstance(data, (dict, list)):
-                if isinstance(data, dict) and "findings" not in data:
-                    return [], "в JSON нет поля «findings»"
-                items = data if isinstance(data, list) else data["findings"]
-                if not isinstance(items, list) or not all(isinstance(it, dict) for it in items):
-                    return [], "поле «findings» должно содержать массив объектов"
-                return items, None
+            # Кандидат начинается с «{» или «[», поэтому json.loads вернул объект или массив.
+            if isinstance(data, dict) and "findings" not in data:
+                return [], "в JSON нет поля «findings»"
+            items = data if isinstance(data, list) else data["findings"]
+            if not isinstance(items, list) or not all(isinstance(it, dict) for it in items):
+                return [], "поле «findings» должно содержать массив объектов"
+            return items, None
     if closed:
         try:
             data = json.loads(closed)
@@ -1041,7 +1051,11 @@ def _chunk(r, system, pages, idx, label, depth=0):
         return []
     user = USER_HEAD + body
     retries = int(st.get("ai_retries") if st.get("ai_retries") is not None else 2)
-    for attempt in range(retries + 1):
+    # Повторы могут быть отключены, но первая попытка обязательна и для старых настроек.
+    retries = max(0, retries)
+    attempt = -1
+    while True:
+        attempt += 1
         why = r.stop_reason()
         if why:
             with r.lock:
@@ -1180,7 +1194,6 @@ def _chunk(r, system, pages, idx, label, depth=0):
         if len(drops) > 8:
             log(f"ИИ · … и еще {len(drops) - 8}")
         return out
-    return []
 
 
 def _split(r, system, pages, idx, label, depth, why):
@@ -1406,7 +1419,7 @@ def diagnose(st, full=False, log=None):
             user = "Проверка связи"
             st2 = dict(st, ai_max_tokens=500)
         res = request(st2, system, user, log, label="проверка", ctx=ctx)
-        items, perr = parse_json(res["text"])
+        _, perr = parse_json(res["text"])
         u = res.get("usage") or {}
         lines.append(f"Ответ за {s_(res['seconds'])} с" + (f", первый знак через {s_(res['first'])} с" if res.get("first") is not None else "")
                      + f", {zn(res['chars'])}, причина остановки: {res.get('finish') or '—'}")
@@ -1427,7 +1440,10 @@ def diagnose(st, full=False, log=None):
         if ctx["compat"] or ctx.get("max_tokens"):
             lines.append("Подстройка под сервис: " + ", ".join(sorted(ctx["compat"]) + (
                 [f"ответ не длиннее {tk(ctx['max_tokens'])}"] if ctx.get("max_tokens") else [])))
-        return (not perr or bool(items)), lines
+        if res.get("finish") in ("content_filter", "refusal", "length", "max_tokens"):
+            lines.append("Модель отклонила запрос или не закончила ответ")
+            return False, lines
+        return not perr, lines
     except AIError as e:
         lines.append(f"Ошибка ({KIND_NAMES.get(e.kind, e.kind)}): {e}")
         return False, lines

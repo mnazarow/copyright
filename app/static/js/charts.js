@@ -68,7 +68,7 @@ if (window.Chart) {
       const meta = c.getDatasetMeta(di); if (meta.hidden) return;
       meta.data.forEach((el, i) => {
         const v = ds.data[i]; if (!v) return;
-        const t = (opts.fmt || nf)(v, i);
+        const t = opts.fmt ? opts.fmt(v, i) : nf(v);
         if (horiz) { x.textAlign = 'left'; x.fillText(t, el.x + 6, el.y); }
         else { x.textAlign = 'center'; x.fillText(t, el.x, el.y - 9); }
       });
@@ -108,6 +108,7 @@ function renderTable(id) {
   const el = cardEl(id), c = CH[id]; if (!el || !c) return;
   if (el.dataset.kind === 'html') return;          // для HTML-карточек таблица — это и есть содержимое
   const box = $('.ch-table', el);
+  if (!c.rows.length) { box.replaceChildren(); return; }
   box.innerHTML = '<div class="tscroll"><table class="t compact"><thead><tr>' + c.head.map(h => `<th>${esc(h)}</th>`).join('')
     + '</tr></thead><tbody>' + c.rows.map(r => '<tr>' + r.map(v => `<td>${typeof v === 'number' ? nf(v, 2) : esc(v ?? '—')}</td>`).join('')
       + '</tr>').join('') + '</tbody></table></div>';
@@ -137,7 +138,7 @@ function downloadBlob(name, blob) {
 }
 
 function toCsv(head, rows) {
-  const q = v => { v = v === null || v === undefined ? '' : String(v); return /[;"\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+  const q = v => { v = v === null || v === undefined ? '' : String(v); return /[;"\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
   return '﻿' + [head].concat(rows).map(r => r.map(q).join(';')).join('\r\n');
 }
 
@@ -148,10 +149,11 @@ function initCards() {
     const id = card.dataset.id, c = CH[id] || {};
     const title = $('h3', card).textContent.trim();
     if (b.dataset.view) {
+      if (!c.rows) return;
       c.tableView = b.dataset.view === 'table';
       $$('[data-view]', card).forEach(x => x.classList.toggle('on', x === b));
       $('.ch-table', card).hidden = !c.tableView;
-      const body = $('.ch-body', card); if (body) body.style.display = c.tableView ? 'none' : '';
+      const body = $('.ch-body', card); if (body) body.style.display = c.tableView || !c.rows?.length ? 'none' : '';
       if (c.tableView) renderTable(id);
       CH[id] = c;
     } else if (b.dataset.act === 'png' && c.chart) {
@@ -245,7 +247,8 @@ function initFilters(defaults, cb) {
     const b = e.target.closest('button'); if (!b) return;
     F[seg.dataset.name] = b.dataset.v;
     if (seg.dataset.name === 'period' && b.dataset.v === 'custom' && !F.from) {
-      const d = new Date(); F.to = d.toISOString().slice(0, 10); d.setDate(d.getDate() - 29); F.from = d.toISOString().slice(0, 10);
+      const now = new Date(), d = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+      F.to = d.toISOString().slice(0, 10); d.setUTCDate(d.getUTCDate() - 29); F.from = d.toISOString().slice(0, 10);
     }
     syncForm(); writeUrl(); cb();
   }));
@@ -414,11 +417,16 @@ async function initAnalytics() {
   loadAnalytics();
 }
 
+// При быстрой смене фильтров ответы могут приходить в обратном порядке.
+let analyticsRequest = 0, explorerRequest = 0, trendsRequest = 0;
 async function loadAnalytics() {
+  const request = ++analyticsRequest;
+  ++explorerRequest;
   loadingState(true);
   let d;
   try { d = await getJson('/api/analytics?' + qs()); }
-  catch (e) { alert('Не удалось получить данные аналитики: ' + e.message); loadingState(false); return; }
+  catch (e) { if (request !== analyticsRequest) return; alert('Не удалось получить данные аналитики: ' + e.message); loadingState(false); return; }
+  if (request !== analyticsRequest) return;
   fillOptions(d.options);
   renderAnalytics(d);
   loadExplorer();
@@ -500,7 +508,7 @@ function renderAnalytics(d) {
     const el = cardEl('verify'); $('.ch-body', el).style.display = 'none';
     $('.ch-empty', el).hidden = false;
     $('.ch-empty', el).innerHTML = k.docs ? '<span class="spill" style="--c:#0ca30c">✓ Все отчеты прошли 25 из 25 проверок</span>' : 'Нет данных';
-    CH.verify = {head: ['Требование', 'Документов'], rows: []};
+    setData('verify', ['Требование', 'Документов'], []);
   }
   renderPagesTop(d.pages_top);
   renderRuleTab(d.rules);
@@ -539,6 +547,7 @@ function renderRecs(recs) {
       if (a.type === 'setting') await postJson('/settings/apply', {key: a.key, value: a.value});
       else if (a.type === 'whitelist') await postJson('/api/analytics/whitelist', {words: a.words});
       else if (a.type === 'glossary') await postJson('/api/analytics/glossary', {good: a.good, bad: a.bad});
+      else throw Error('Неизвестное действие');
       b.textContent = 'Сделано ✓'; b.disabled = true;
     } catch (e) { alert('Не выполнено: ' + e.message); }
   });
@@ -652,7 +661,7 @@ function renderUnknown(rows) {
   const sel = () => $$('[data-w]', box).filter(c => c.checked).map(c => rows[c.dataset.w].word);
   const upd = () => { $('#wl-add').disabled = !sel().length; };
   box.querySelectorAll('[data-w]').forEach(c => c.onchange = upd);
-  const all = $('#wl-all'); if (all) all.onchange = () => { $$('[data-w]', box).forEach(c => { c.checked = all.checked; }); upd(); };
+  const all = $('#wl-all'); all.onchange = () => { $$('[data-w]', box).forEach(c => { c.checked = all.checked; }); upd(); };
   const add = async words => {
     try { const j = await postJson('/api/analytics/whitelist', {words}); loadAnalytics(); return j; }
     catch (e) { alert(e.message); }
@@ -662,9 +671,21 @@ function renderUnknown(rows) {
 }
 
 async function loadExplorer() {
+  const request = ++explorerRequest;
   let d;
   try { d = await getJson(`/api/analytics/findings?limit=${EX.limit}&offset=${EX.offset}&` + qs({text: EX.text, bad: EX.bad})); }
-  catch (e) { return; }
+  catch (e) {
+    if (request !== explorerRequest) return;
+    EX.rows = [];
+    $('#ex-table tbody').replaceChildren();
+    $('#ex-count').textContent = 'Не удалось получить замечания';
+    $('#ex-page').textContent = '';
+    $('#ex-prev').disabled = $('#ex-next').disabled = true;
+    $('#ex-all').checked = false;
+    bulkState();
+    return;
+  }
+  if (request !== explorerRequest) return;
   EX.rows = d.rows;
   const tb = $('#ex-table tbody');
   tb.innerHTML = d.rows.map((r, i) => `<tr class="${r.status}"><td><input type="checkbox" data-i="${i}" ${r.locked ? 'disabled' : ''}></td>`
@@ -713,8 +734,12 @@ function initTrends() {
 
 async function loadTrends() {
   loadingState(true);
-  try { TD = await getJson('/api/trends?' + qs()); }
-  catch (e) { alert('Не удалось получить данные трендов: ' + e.message); loadingState(false); return; }
+  const request = ++trendsRequest;
+  let next;
+  try { next = await getJson('/api/trends?' + qs()); }
+  catch (e) { if (request !== trendsRequest) return; alert('Не удалось получить данные трендов: ' + e.message); loadingState(false); return; }
+  if (request !== trendsRequest) return;
+  TD = next;
   fillOptions(TD.options);
   renderTrends(TD);
   loadingState(false);
@@ -750,8 +775,8 @@ function insight(t) {
   } else if (c.density.cur !== null) parts.push(`Плотность ошибок за период — ${nf(c.density.cur, 2)} на 10 страниц; в предыдущем периоде документов нет.`);
   if (t.density_slope !== null) parts.push(`Линейный тренд: ${t.density_slope < 0 ? '↓ снижение' : t.density_slope > 0 ? '↑ рост' : 'ровно'} на ${nf(Math.abs(t.density_slope), 3)} за ${({day: 'день', week: 'неделю', month: 'месяц'})[t.gran]}.`);
   const up = t.rules.filter(r => r.delta_pct !== null && r.delta_pct > 30 && r.cur >= 5).slice(0, 2);
-  if (up.length) parts.push('Заметно чаще срабатывают: ' + up.map(r => `«${r.label}» (+${nf(r.delta_pct, 0)} %)`).join(', ') + '.');
-  if (t.new_rules.length && t.has_before) parts.push('Впервые в периоде: ' + t.new_rules.slice(0, 3).map(r => `«${r.label}»`).join(', ') + '.');
+  if (up.length) parts.push('Заметно чаще срабатывают: ' + up.map(r => `«${esc(r.label)}» (+${nf(r.delta_pct, 0)} %)`).join(', ') + '.');
+  if (t.new_rules.length && t.has_before) parts.push('Впервые в периоде: ' + t.new_rules.slice(0, 3).map(r => `«${esc(r.label)}»`).join(', ') + '.');
   const box = $('#t-insight'); box.hidden = !parts.length; box.innerHTML = '<b>Коротко:</b> ' + parts.join(' ');
 }
 
@@ -833,13 +858,13 @@ function renderFamilies(t) {
   const labels = Array.from({length: maxV}, (_, i) => 'версия ' + (i + 1));
   if (!fams.length) {
     if (CH['t-families'] && CH['t-families'].chart) CH['t-families'].chart.destroy();
-    CH['t-families'] = {head: ['Семейство'], rows: []};
+    if (CH['t-families']) CH['t-families'].chart = null;
     setData('t-families', ['Семейство'], []);
   } else {
     line('t-families', labels, fams.map((f, i) => ({label: short(f.family, 34), data: f.versions.map(v => v.density), color: PAL[i]})),
       {yTitle: 'замечаний на 10 стр.'});
-    CH['t-families'].rows = fams.flatMap(f => f.versions.map((v, i) => [f.family, i + 1, v.name, v.created, v.findings, v.density]));
-    CH['t-families'].head = ['Семейство', 'Версия', 'Документ', 'Дата', 'Замечаний', 'На 10 стр.'];
+    setData('t-families', ['Семейство', 'Версия', 'Документ', 'Дата', 'Замечаний', 'На 10 стр.'],
+      fams.flatMap(f => f.versions.map((v, i) => [f.family, i + 1, v.name, v.created, v.findings, v.density])));
   }
   const html = '<div class="tscroll"><table class="t compact"><thead><tr><th>Семейство</th><th>Версий</th><th>Первая</th><th>Последняя</th><th>Изменение</th><th>Версии</th></tr></thead><tbody>'
     + t.families.map(f => `<tr><td>${esc(f.family)}</td><td>${f.versions.length}</td><td>${nf(f.first, 2)}</td><td>${nf(f.last, 2)}</td><td>${deltaCell(f.change_pct, true)}</td>`
@@ -855,7 +880,7 @@ function renderCalendar(t) {
   const weeks = []; days.forEach((d, i) => { const w = Math.floor(i / 7); (weeks[w] = weeks[w] || []).push(d); });
   const MON = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
   let lastM = -1;
-  const head = weeks.map(w => { const m = new Date(w[0].d).getMonth(); const s = m !== lastM ? MON[m] : ''; lastM = m; return `<span>${s}</span>`; }).join('');
+  const head = weeks.map(w => { const m = new Date(w[0].d).getUTCMonth(); const s = m !== lastM ? MON[m] : ''; lastM = m; return `<span>${s}</span>`; }).join('');
   const grid = weeks.map(w => '<div class="cw">' + w.map(d => `<i data-d="${d.d}" style="background:${seqColor(d.docs, max)}" title="${d.d}: документов ${d.docs}, замечаний ${d.findings}"></i>`).join('') + '</div>').join('');
   const total = days.reduce((a, d) => a + d.docs, 0), active = days.filter(d => d.docs).length;
   const html = `<div class="cal"><div class="cal-days"><span>пн</span><span></span><span>ср</span><span></span><span>пт</span><span></span><span>вс</span></div>`

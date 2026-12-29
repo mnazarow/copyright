@@ -8,24 +8,28 @@
 Замечания новой версии без пары в старой — «новые». Отклоненные корректором (✕) замечания не учитываются.
 """
 import difflib
-import json
 import os
 import re
 
-from . import analytics, core
+from . import analytics, batch, core, reports
 from .pipeline.common import PairCache, norm, safe_dpi
 
 SKIP_RULES = ("batch", "candidate")
 
 
-def page_texts(jid):
-    p = os.path.join(core.job_dir(jid), "dump.json")
-    if not os.path.exists(p):
+def page_texts(jid, *, headers=True):
+    """Без текста обеих версий нельзя объявлять ошибки исправленными."""
+    try:
+        dump = batch.load_dump(jid)
+    except (OSError, ValueError):
         return []
-    with open(p, encoding="utf-8") as fh:
-        dump = json.load(fh)
-    return [" ".join(pg.get("head", []) + [ln["text"] for ln in pg.get("lines", [])] + pg.get("foot", []))
-            for pg in dump.get("lines", [])]
+    pages = []
+    for pg in (dump or {}).get("lines", []):
+        text = [ln["text"] for ln in pg["lines"]]
+        if headers:
+            text = pg.get("head", []) + text + pg.get("foot", [])
+        pages.append(" ".join(text))
+    return pages if any(line.strip() for line in pages) else []
 
 
 SPACE_RULES = ("dspace", "dot", "digitword", "unit", "equals", "times", "pct", "thousands", "mwc", "degree", "range")
@@ -58,10 +62,11 @@ _cache = PairCache()
 
 def compare(a, b):
     ja, jb = core.get_job(a), core.get_job(b)
-    if not (ja and jb):
+    if not (ja and jb and ja["status"] == jb["status"] == "done"):
         return None
     key = ("versions", a, b, PairCache.stamp(core.job_dir(a)), PairCache.stamp(core.job_dir(b)),
-           ja.get("name"), jb.get("name"), ja.get("status"), jb.get("status"))
+           ja.get("name"), jb.get("name"), core.edit_generation(ja), core.edit_generation(jb),
+           ja["revision"], jb["revision"])
     return _cache.get(key, lambda: _compare(a, b, ja, jb))
 
 
@@ -80,11 +85,16 @@ def similarity(x, y):
 
 def _compare(a, b, ja, jb):
     sa, sb = core.load_state(a), core.load_state(b)
-    if not (ja and jb and sa and sb):
+    try:
+        reports.validate_state(sa)
+        reports.validate_state(sb)
+    except reports.Conflict:
+        return None
+    ta, tb = page_texts(a), page_texts(b)
+    if not ta or not tb:
         return None
     fa = [f for f in sa["findings"] if f.get("status") != "rejected" and f.get("rule") not in SKIP_RULES]
     fb = [f for f in sb["findings"] if f.get("status") != "rejected" and f.get("rule") not in SKIP_RULES]
-    tb = page_texts(b)
     raw_b = " ".join(tb)
     text_b = norm(raw_b).lower()
     flat_b = re.sub(r"[ \t]+", " ", raw_b)
@@ -117,7 +127,6 @@ def _compare(a, b, ja, jb):
     new = [f for f in fb if id(f) not in used]
 
     # какие страницы изменились (по тексту)
-    ta = page_texts(a)
     changed = []
     for i in range(max(len(ta), len(tb))):
         x = ta[i] if i < len(ta) else ""

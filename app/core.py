@@ -101,11 +101,15 @@ def _secret():
     if not os.path.exists(p):
         try:
             fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            os.write(fd, secrets.token_hex(32).encode())
-            os.close(fd)
+            with os.fdopen(fd, "w", encoding="ascii") as fh:
+                fh.write(secrets.token_hex(32))
         except FileExistsError:
             pass
-    return open(p).read().strip()
+    with open(p, encoding="utf-8") as fh:
+        value = fh.read().strip()
+    if not value:
+        raise RuntimeError("Пустой ключ подписи сеансов в .secret")
+    return value
 
 
 SECRET = _secret()
@@ -165,7 +169,7 @@ def _settings_written():
 
 
 def _load_settings_file():
-    st = dict(DEFAULTS)
+    st = copy.deepcopy(DEFAULTS)
     saved = {}
     if os.path.exists(SETTINGS_FILE):
         try:
@@ -181,10 +185,16 @@ def _load_settings_file():
             try:
                 st[k] = coerce(k, v)
             except Exception:  # noqa
-                st[k] = DEFAULTS[k]
+                st[k] = copy.deepcopy(DEFAULTS[k])
         else:
             st[k] = v
-    if saved and int(saved.get("_version") or 0) < SETTINGS_VERSION:
+    try:
+        version = int(saved.get("_version") or 0)
+    except (ValueError, TypeError, OverflowError):
+        log.warning("некорректная версия settings.json — автоматическая миграция пропущена")
+        st.pop("_version", None)
+        return st
+    if saved and version < SETTINGS_VERSION:
         _migrate(st)
         try:
             save_settings(st)
@@ -847,9 +857,6 @@ def _supervise_inner(jid, attempt):
                         pass
                 elif time.time() - cancel_at > CANCEL_GRACE:
                     _kill_group(proc)
-    except BaseException:
-        _kill_group(proc)
-        raise
     finally:
         _kill_group(proc)                            # оставшиеся дочерние процессы задания
         try:
@@ -1035,8 +1042,11 @@ def _run_logged_job(jid, job, d, write, logf):
     try:
         st = load_settings()
         try:
-            st.update(json.loads(job.get("settings") or "{}"))
-        except ValueError:
+            options = json.loads(job.get("settings") or "{}")
+            if not isinstance(options, dict):
+                raise TypeError
+            st.update(options)
+        except (ValueError, TypeError):
             jlog("⚠ настройки задания повреждены — используются общие настройки")
         from .pipeline import office
         source = office.checked_source(d, job)

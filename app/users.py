@@ -71,10 +71,12 @@ def hash_pw(pw, salt=None, it=200_000):
 
 def verify_pw(pw, stored):
     try:
-        _, it, salt, h = stored.split("$")
-    except (ValueError, AttributeError):
+        method, it, salt, h = stored.split("$")
+        if method != "pbkdf2_sha256":
+            return False
+        good = hashlib.pbkdf2_hmac("sha256", (pw or "").encode(), salt.encode(), int(it)).hex()
+    except (ValueError, TypeError, OverflowError, AttributeError):
         return False
-    good = hashlib.pbkdf2_hmac("sha256", (pw or "").encode(), salt.encode(), int(it)).hex()
     return hmac.compare_digest(good.encode(), h.encode())
 
 
@@ -103,7 +105,8 @@ def all_users():
         return [dict(r) for r in c.execute("SELECT * FROM users ORDER BY login")]
 
 
-def save(login, name="", role="author", password=None, source="local", active=1, email="", department=""):
+def save(login, name="", role="author", password=None, source="local", active=1, email="", department="",
+         *, external=False, oidc_sub=""):
     if not LOGIN_RE.match(login or "") or login.lower() == BUILTIN:
         raise ValueError("Логин: 2–64 символа (буквы, цифры, точка, @, дефис); «admin» зарезервирован")
     if role not in ROLES:
@@ -111,23 +114,28 @@ def save(login, name="", role="author", password=None, source="local", active=1,
     email = (email or "").strip()
     if email and not EMAIL_RE.match(email):
         raise ValueError("Почта: один адрес вида имя@домен")
-    u = get(login)
     pw = hash_pw(password) if password else None      # медленный хэш — до транзакции, а не с занятой базой
     with core.db() as c:
+        # Между проверкой логина и записью другая заявка может создать или отключить учетную запись.
+        c.execute("BEGIN IMMEDIATE")
+        u = c.execute("SELECT * FROM users WHERE login=?", (login,)).fetchone()
+        if external and u:
+            if u["source"] != source or u["oidc_sub"] != oidc_sub or not u["active"] or source == "cert":
+                raise ValueError("Логин занят другой учетной записью или отключен")
+            if source == "ldap":
+                return dict(u)  # роль и профиль существующего пользователя назначает администратор
         if u:
             c.execute("UPDATE users SET name=?, role=?, active=?, email=?, department=? WHERE login=?",
                       (name, role, int(bool(active)), email, department, login))
         else:
-            c.execute("INSERT INTO users(login,name,role,source,active,email,department,created) VALUES(?,?,?,?,?,?,?,?)",
-                      (login, name, role, source, int(bool(active)), email, department, now()))
+            if oidc_sub and c.execute("SELECT 1 FROM users WHERE oidc_sub=?", (oidc_sub,)).fetchone():
+                raise ValueError("Идентификатор OIDC уже привязан к другому логину")
+            c.execute("INSERT INTO users(login,name,role,source,active,email,department,created,oidc_sub) "
+                      "VALUES(?,?,?,?,?,?,?,?,?)",
+                      (login, name, role, source, int(bool(active)), email, department, now(), oidc_sub))
         if pw:
             c.execute("UPDATE users SET pw=? WHERE login=?", (pw, login))
-    return get(login)
-
-
-def set_oidc_sub(login, sub):
-    with core.db() as c:
-        c.execute("UPDATE users SET oidc_sub=? WHERE login=?", (sub, login))
+        return dict(c.execute("SELECT * FROM users WHERE login=?", (login,)).fetchone())
 
 
 def by_oidc_sub(sub):
@@ -171,10 +179,10 @@ def authenticate(login, password, st):
         if not u:
             email = info.get("email", "")
             try:
-                u = save(login, info.get("name", ""), st.get("ldap_default_role") or "author", source="ldap",
+                u = save(login, info.get("name", ""), st.get("ldap_default_role") or "author", source="ldap", external=True,
                          email=email if EMAIL_RE.match(email or "") else "", department=info.get("department", ""))
-            except Exception:  # noqa — параллельный первый вход: запись уже создана
-                u = get(login)
+            except ValueError:
+                return None, "bad"
         return (u, None) if u else (None, "bad")
     return None, "bad"
 

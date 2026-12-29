@@ -244,7 +244,7 @@ def typography(idx, st):
 def percent(idx, st):
     pol = st.get("percent_space", "consistent")
     a = rule_regex(idx, "pct", r"(\d)%", r"\1 %", "Единообразие", "")
-    b = rule_regex(idx, "pct", r"(\d) %", r"\1%", "Единообразие", "")
+    b = rule_regex(idx, "pct", r"(\d)[ \u00a0\u202f]%", r"\1%", "Единообразие", "")
     if pol == "nospace":
         flag = b
     elif pol == "space":
@@ -367,7 +367,7 @@ def parse_pairs(text):
         if ":" in line:
             right, wrong = line.split(":", 1)
             for w in wrong.split(","):
-                if w.strip():
+                if right.strip() and w.strip():
                     out.append((right.strip(), w.strip()))
     return out
 
@@ -393,6 +393,8 @@ def house(idx, st):
             continue
         word, _, repl = line.partition(":")
         word, repl = word.strip(), repl.strip()
+        if not word:
+            continue
         rx = re.compile(r"(?<![\wА-яЁё])" + re.escape(word) + r"(?![\wА-яЁё])", re.IGNORECASE)
         for page, zone, row in each_line(idx):
             text = row["text"]
@@ -474,12 +476,13 @@ def requisites(idx, st):
         for page, p in idx.pages.items():
             lines = [ln["text"] for ln in p["lines"]]
             for i, t in enumerate(lines):
-                if not any(norm(k) and norm(k) in norm(t) for k in keys) or "доб." in t:
+                contact = next((k for k in keys if norm(k) and norm(k) in norm(t)), None)
+                if not contact or "доб." in t:
                     continue                      # добавочный номер — другое подразделение (склад)
                 near = nearest_address(lines, i)
                 if near and norm(addr) not in norm(near) and norm(near) not in norm(addr):
                     H.append(hit("requisites", page, near, near, None, AUTHOR,
-                                 f"Эталонные реквизиты ({name}): рядом с «{keys[0]}» должен стоять адрес «{addr}», "
+                                 f"Эталонные реквизиты ({name}): рядом с «{contact}» должен стоять адрес «{addr}», "
                                  f"в документе — «{near.strip()}» (п. 5.12).", group=("req", page, near)))
     return H
 
@@ -771,7 +774,8 @@ def dedupe(findings):
                         occurrences.append(occurrence)
             if f["page"] != g["page"] and "также стр." not in g["clause"] and "системно" not in g["clause"]:
                 g["clause"] += f" (также стр. {f['page']})"
-            elif "также стр." in g["clause"] and f"стр. {f['page']}" not in g["clause"] and f["page"] != g["page"]:
+            elif ("также стр." in g["clause"] and f["page"] != g["page"]
+                  and str(f["page"]) not in re.findall(r"\d+", g["clause"].split("также стр.")[-1])):
                 g["clause"] = g["clause"].rstrip(")") + f", {f['page']})"
             if f["note"] not in g["note"] and f.get("rule") != g.get("rule"):
                 g["note"] += " " + f["note"]

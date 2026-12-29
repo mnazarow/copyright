@@ -9,6 +9,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import time
 from urllib.parse import urlencode, urlparse
@@ -89,8 +90,11 @@ def start(st, request, nxt):
 def _claims_from_jwt(token):
     try:
         payload = token.split(".")[1]
-        return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-    except (IndexError, ValueError):
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        if not isinstance(claims, dict):
+            raise TypeError
+        return claims
+    except (IndexError, AttributeError, TypeError, ValueError):
         raise ValueError("сервер учетных записей вернул неверный id_token")
 
 
@@ -109,18 +113,22 @@ def finish(st, request, code, state, cookie):
     if r.status_code != 200:
         raise ValueError(f"сервер учетных записей отклонил код ({r.status_code}): {r.text[:200]}")
     tok = r.json()
-    claims = _claims_from_jwt(tok.get("id_token") or "")
+    claims = _claims_from_jwt(tok.get("id_token") if isinstance(tok, dict) else None)
     aud = claims.get("aud")
     aud = aud if isinstance(aud, list) else [aud]
-    if claims.get("iss", "").rstrip("/") != (conf.get("issuer") or st["oidc_issuer"]).rstrip("/"):
+    if not isinstance(claims.get("iss"), str) or claims["iss"].rstrip("/") != (conf.get("issuer") or st["oidc_issuer"]).rstrip("/"):
         raise ValueError("id_token выдан другим сервером (iss)")
     if st["oidc_client_id"] not in aud:
         raise ValueError("id_token выдан другому приложению (aud)")
     if len(aud) > 1 and claims.get("azp") != st["oidc_client_id"]:
         raise ValueError("id_token выдан другому приложению (azp)")
-    if not claims.get("sub"):
+    if not isinstance(claims.get("sub"), str) or not claims["sub"]:
         raise ValueError("в id_token нет идентификатора пользователя (sub)")
-    if float(claims.get("exp", 0)) < time.time() - 60:
+    try:
+        expiry = float(claims.get("exp", 0))
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("неверный срок действия id_token")
+    if not math.isfinite(expiry) or expiry < time.time() - 60:
         raise ValueError("id_token просрочен")
     if claims.get("nonce") != saved["nonce"]:
         raise ValueError("неверный nonce — возможна попытка повторного входа")
@@ -128,7 +136,9 @@ def finish(st, request, code, state, cookie):
         try:
             ui = httpx.get(conf["userinfo_endpoint"], headers={"Authorization": f"Bearer {tok['access_token']}"}, timeout=10)
             if ui.status_code == 200:
-                claims = {**ui.json(), **claims}
+                profile = ui.json()
+                if profile.get("sub", claims["sub"]) == claims["sub"]:
+                    claims = {**profile, **claims}
         except Exception:  # noqa — сведения профиля необязательны
             pass
     claims["_iss_sub"] = f"{claims.get('iss', '').rstrip('/')}|{claims['sub']}"
@@ -190,13 +200,5 @@ def provision(st, claims):
         role = u["role"] if u else (st.get("oidc_default_role") or "author")
     name = claims.get("name") or " ".join(x for x in (claims.get("family_name"), claims.get("given_name")) if x) or (u or {}).get("name", "")
     dept = claims.get("department") or (u or {}).get("department", "")
-    try:
-        saved = users.save(login, str(name)[:120], role, None, source="oidc", active=1, email=email,
-                           department=str(dept)[:120])
-    except ValueError:
-        raise
-    except Exception:  # noqa — параллельный первый вход
-        saved = users.get(login)
-    if key and saved and not u:
-        users.set_oidc_sub(login, key)
-    return saved
+    return users.save(login, str(name)[:120], role, None, source="oidc", active=1, email=email,
+                      department=str(dept)[:120], external=True, oidc_sub=key)

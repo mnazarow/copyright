@@ -1,5 +1,6 @@
 """Веб-сервис «Корректор»: загрузка PDF, отчет о корректорской вычитке, настройки, документация."""
 import asyncio
+import codecs
 import collections
 import contextlib
 import datetime as dt
@@ -341,7 +342,7 @@ def _take_attempt(keys_limits):
     now = time.time()
     with _fails_lock:
         if len(_fails) > 20000:                        # чистим только истекшие записи
-            for k in [k for k, v in _fails.items() if v[1] < now]:   # действующие блокировки сохраняются
+            for k in [k for k, v in _fails.items() if v[1] and v[1] < now]:   # действующие блокировки сохраняются
                 _fails.pop(k, None)
         if len(_fails) > 50000:                        # поток незаблокированных записей — память не растет без предела
             for k in list(_fails)[:25000]:
@@ -809,6 +810,10 @@ def read_log(jid, offset=0, limit=LOG_CHUNK):
             data = data[:nl + 1]
         elif len(data) < limit:
             data = b""                                # строка еще пишется — дочитаем в следующий раз
+        else:
+            # Сверхдлинная строка. Не отдавать часть многобайтной буквы на границе порций.
+            _, consumed = codecs.utf_8_decode(data, "replace", False)
+            data = data[:consumed or len(data)]
     return {"text": data.decode("utf-8", "replace"), "offset": offset + len(data), "size": size, "reset": reset,
             "truncated": truncated}
 
@@ -1253,7 +1258,9 @@ async def json_body(request, default=None):
     try:
         body = await request.json()
     except ValueError:
-        if default is not None:
+        # Пустое тело совместимо со старыми клиентами. Поврежденный JSON не должен
+        # запускать пересборку без переданного номера версии.
+        if default is not None and not (await request.body()).strip():
             return default
         raise HTTPException(400, "Ожидается JSON")
     if not isinstance(body, dict):
@@ -1423,7 +1430,10 @@ async def api_whitelist(request: Request):
     def upd(st):
         cur = (st.get("whitelist") or "").split()
         low = {w.lower() for w in cur}
-        added[:] = [w for w in dict.fromkeys(words) if w.lower() not in low]
+        for word in words:
+            if word.lower() not in low:
+                low.add(word.lower())
+                added.append(word)
         st["whitelist"] = " ".join(cur + added)
     core.update_settings(upd)
     users.audit(request, "whitelist", ", ".join(added))

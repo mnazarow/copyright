@@ -80,4 +80,4 @@ python-docx, FastAPI, Hunspell, LanguageTool (LGPL, по желанию), Tesser
 
 ## Проверка изменений
 
-Запустите `python3 -m pytest -q tests/` из корня проекта. В [руководстве администратора](docs/administration.md) описаны измерение покрытия строк и ветвей Python и отдельный тест в Chromium.
+После [установки тестовых зависимостей](docs/administration.md#11-автоматические-тесты) запустите `bash scripts/check_coverage.sh`. Команда проверяет 100% покрытия Python и JavaScript, затем запускает сквозной тест Chromium. Для отдельного прогона Python используйте `python3 -m pytest -q tests/`.

@@ -77,6 +77,9 @@ def _new_lines(lines, original):
             parts = row["text"].split(maxsplit=1)
             if len(parts) == 2 and (parts[0] == overlap["text"].strip() or row.get("bullet")):
                 result.append(dict(row, text=parts[1], x=overlap["right"], bullet=False, first_box=None))
+            else:
+                # Если OCR пропустил сам маркер, сохраняем текст пункта целиком.
+                result.append(dict(row, x=overlap["right"]))
     return result
 
 

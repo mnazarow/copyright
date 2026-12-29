@@ -7,12 +7,11 @@
   * обозначения изделий (SPL-1010, EVR32, DN50).
 При одинаковом числе страниц сравнение идет постранично, иначе — по документу целиком.
 """
-import json
-import os
 import re
 from collections import Counter
 
 from . import core
+from .compare import page_texts
 from .pipeline.common import PairCache
 from .pipeline.numbers import NUM_EN, NUM_RU, matched_number
 from .pipeline.products import TOKEN
@@ -44,7 +43,7 @@ def _canon(match, lang):
     v = matched_number(match, lang)
     if v is None:
         return None
-    return f"{v:.6f}".rstrip("0").rstrip(".")
+    return f"{v or 0:.6f}".rstrip("0").rstrip(".")
 
 
 def _blank(text, spans):
@@ -90,15 +89,6 @@ def extract(text, lang):
     return with_units, plain, models
 
 
-def _pages(jid):
-    p = os.path.join(core.job_dir(jid), "dump.json")
-    if not os.path.exists(p):
-        return None
-    with open(p, encoding="utf-8") as fh:
-        dump = json.load(fh)
-    return [" ".join(ln["text"] for ln in pg.get("lines", [])) for pg in dump.get("lines", [])]
-
-
 def _fmt(item, lang):
     if isinstance(item, tuple):
         v, u = item
@@ -117,16 +107,16 @@ _cache = PairCache()
 
 def compare(a, b):
     ja, jb = core.get_job(a), core.get_job(b)
-    if not (ja and jb):
+    if not (ja and jb and ja["status"] == jb["status"] == "done"):
         return None
     key = ("lang", a, b, PairCache.stamp(core.job_dir(a), ("dump.json",)), PairCache.stamp(core.job_dir(b), ("dump.json",)),
-           ja.get("name"), jb.get("name"))
+           ja.get("name"), jb.get("name"), core.edit_generation(ja), core.edit_generation(jb))
     return _cache.get(key, lambda: _compare(a, b, ja, jb))
 
 
 def _compare(a, b, ja, jb):
-    pa, pb = _pages(a), _pages(b)
-    if not (ja and jb and pa is not None and pb is not None):
+    pa, pb = page_texts(a, headers=False), page_texts(b, headers=False)
+    if not pa or not pb:
         return None
     la, lb = lang_of(" ".join(pa)), lang_of(" ".join(pb))
     by_page = len(pa) == len(pb)

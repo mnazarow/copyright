@@ -328,10 +328,13 @@ async def job_bitrix(request: Request, jid: int, generation: int | None = None):
 
 
 # ------------------------------------------------------------------ справочник продукции
+PRODUCTS_LIMIT = 50 * 1024 * 1024
+
+
 async def _products_from_request(request):
     from .pipeline import products
     ctype = request.headers.get("content-type", "")
-    limit = 50 * 1024 * 1024
+    limit = PRODUCTS_LIMIT
     if ctype.startswith("multipart/"):
         form = await request.form()
         f = form.get("file")
@@ -506,9 +509,10 @@ async def settings_apply(request: Request):
     except ValueError:
         raise HTTPException(400, "Ожидается JSON")
     key = body.get("key") if isinstance(body, dict) else None
-    if key not in SCHEMA or SCHEMA[key]["type"] != "bool":
+    if (not isinstance(key, str) or key not in SCHEMA or SCHEMA[key]["type"] != "bool"
+            or not isinstance(body.get("value"), bool)):
         raise HTTPException(400, "Так можно менять только логические настройки (включено/выключено)")
-    st = core.update_settings(lambda s: s.__setitem__(key, bool(body.get("value"))))
+    st = core.update_settings(lambda s: s.__setitem__(key, body["value"]))
     users.audit(request, "settings", key, {key: st[key]})
     return {"ok": True, "key": key, "value": st[key], "title": SCHEMA[key]["title"]}
 

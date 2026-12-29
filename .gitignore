@@ -11,3 +11,4 @@ app/BUILD
 htmlcov/
 coverage.json
 node_modules/
+coverage-js/

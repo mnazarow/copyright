@@ -157,7 +157,7 @@ def finish(src, dst, version):
     body = d.element.body
     first = body[0]
 
-    def para_before(text="", size=11, bold=False, color=None, space=6, align=None):
+    def para_before(text="", size=11, bold=False, color=None, space=6):
         p = d.add_paragraph()
         body.remove(p._p)
         first.addprevious(p._p)
@@ -167,8 +167,6 @@ def finish(src, dst, version):
             if color:
                 r.font.color.rgb = color
         p.paragraph_format.space_after = Pt(space)
-        if align:
-            p.alignment = align
         return p
 
     # титул

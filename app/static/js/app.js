@@ -78,9 +78,18 @@ function pollJobsTable(reloadWhenDone) {
 function markCell(td) {
   const raw = td.textContent, mark = td.dataset.mark || '';
   const parts = mark.split(' … ').map(s => s.trim()).filter(s => s && !['—', '-', '–'].includes(s));
-  let html = esc(raw);
-  parts.forEach(p => { const e = esc(p); const i = html.indexOf(e); if (i >= 0) html = html.slice(0, i) + '<mark>' + e + '</mark>' + html.slice(i + e.length); });
-  td.innerHTML = html;
+  // Ищем фрагменты в исходном тексте. Повтор может встретиться в названии тега или HTML-сущности.
+  td.replaceChildren();
+  let offset = 0;
+  for (const part of parts) {
+    const start = raw.indexOf(part, offset);
+    if (start < 0) continue;
+    const mark = document.createElement('mark');
+    mark.textContent = part;
+    td.append(raw.slice(offset, start), mark);
+    offset = start + part.length;
+  }
+  td.append(raw.slice(offset));
 }
 function closeViewer() { $('#viewer').classList.remove('on'); }
 function closeEditor() { $('#editor').classList.remove('on'); }
@@ -101,11 +110,22 @@ function renderLog(pre, text) {
   while (pre.childNodes.length > 6000) pre.removeChild(pre.firstChild);    // браузер не тормозит на длинных журналах
 }
 function initJob(id, generation, revision) {
-  async function updateRevision(resp) {
-    const r = await resp.json();
-    revision = r.revision;
-    $$('.wf-form [name="revision"], .job-head [name="revision"]').forEach(field => { field.value = revision; });
-    if ($('#dirty-report')) $('#dirty-report').hidden = false;
+  async function saveFinding(fid, body) {
+    try {
+      const resp = await fetch(`/api/jobs/${id}/findings/${fid}`, {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+      });
+      const r = await resp.json();
+      if (!resp.ok) throw Error(r.error || r.detail || 'ошибка ' + resp.status);
+      if (!Number.isInteger(r.revision)) throw Error('сервер не подтвердил изменение');
+      revision = r.revision;
+      $$('.wf-form [name="revision"], .job-head [name="revision"]').forEach(field => { field.value = revision; });
+      if ($('#dirty-report')) $('#dirty-report').hidden = false;
+      return true;
+    } catch (e) {
+      alert('Не сохранено: ' + e.message);
+      return false;
+    }
   }
   const pre = $('#joblog');
   if (pre) { const t = pre.textContent; pre.textContent = ''; renderLog(pre, t); pre.scrollTop = pre.scrollHeight; }
@@ -152,7 +172,7 @@ function initJob(id, generation, revision) {
   $$('#findings td.f-src, #findings td.f-fix').forEach(markCell);
   const apply = () => {
     const t = $('#flt-type').value, s = $('#flt-status').value, src = $('#flt-src').value, q = $('#flt-q').value.toLowerCase();
-    const groups = {rules: r => !['spell', 'ai', 'table', 'toc', 'ref', 'requisites', 'batch'].includes(r), spell: r => r === 'spell' || r === 'lt',
+    const groups = {rules: r => !['spell', 'lt', 'ai', 'table', 'toc', 'ref', 'requisites', 'batch'].includes(r), spell: r => r === 'spell' || r === 'lt',
       ai: r => r === 'ai', data: r => ['table', 'toc', 'ref', 'requisites', 'batch'].includes(r)};
     let n = 0;
     $$('#findings tr[data-id]').forEach(tr => {
@@ -182,14 +202,9 @@ function initJob(id, generation, revision) {
       $('#editor').classList.add('on'); return;
     }
     const status = tr.dataset.status === act ? 'new' : act;
-    const resp = await fetch(`/api/jobs/${id}/findings/${fid}`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({status, generation, revision})})
-      .catch(() => null);
-    if (!resp || !resp.ok) {
-      const e = resp ? await resp.json().catch(() => ({})) : {};
-      alert('Отметка не сохранена: ' + (e.error || e.detail || 'нет связи с сервером')); return;
-    }
-    await updateRevision(resp);
+    if (!await saveFinding(fid, {status, generation, revision})) return;
     tr.dataset.status = status; tr.className = status;
+    apply();
   }));
   $('#e-save') && $('#e-save').addEventListener('click', async () => {
     const tr = editing, body = {generation, revision, type: $('#e-type').value, fix: $('#e-fix').value, good: $('#e-good').value, note: $('#e-note').value, status: 'accepted'};
@@ -201,13 +216,11 @@ function initJob(id, generation, revision) {
     }
     if (!body.note.trim()) { alert('Напишите пояснение: почему это ошибка.'); return; }
     if (body.type === 'Требует проверки автором') { body.fix = '—'; body.good = '—'; }
-    const resp = await fetch(`/api/jobs/${id}/findings/${tr.dataset.id}`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-    if (!resp.ok) { const e = await resp.json().catch(() => ({})); alert(e.detail || e.error || 'Не сохранено'); return; }
-    await updateRevision(resp);
+    if (!await saveFinding(tr.dataset.id, body)) return;
     tr.dataset.type = body.type; tr.children[2].textContent = body.type;
     const fx = $('.f-fix', tr); fx.textContent = body.fix; fx.dataset.mark = body.good; markCell(fx);
     $('.f-note', tr).textContent = body.note; tr.dataset.status = 'accepted'; tr.className = 'accepted';
-    closeEditor();
+    closeEditor(); apply();
   });
   $('#rebuild') && $('#rebuild').addEventListener('click', async () => {
     const msg = $('#rebuild-msg'); msg.textContent = 'Сборка отчета и 25 проверок…';
@@ -247,7 +260,8 @@ function initSettings() {
   });
   window.addEventListener('beforeunload', e => { if ($('#dirty').textContent) { e.preventDefault(); e.returnValue = ''; } });
   form.addEventListener('submit', () => { $('#dirty').textContent = ''; });
-  const h = decodeURIComponent(location.hash || '');
+  let h;
+  try { h = decodeURIComponent(location.hash || ''); } catch (e) { return; }
   if (h.startsWith('#set-')) {
     const el = document.getElementById(h.slice(1));
     if (el) { el.classList.add('open', 'focus'); setTimeout(() => el.scrollIntoView({block: 'center'}), 50); }
@@ -291,7 +305,12 @@ async function verifyBackup(name, btn) {
 }
 async function genToken(btn) {
   if (!confirm('Создать новый токен API? Старый перестанет работать.')) return;
-  const r = await fetch('/settings/token', {method: 'POST'}).then(x => x.json());
+  let r;
+  try {
+    const response = await fetch('/settings/token', {method: 'POST'});
+    r = await response.json();
+    if (!response.ok || !r.token) throw Error('сервер не вернул токен');
+  } catch (e) { alert('Токен не получен: ' + e.message); return; }
   prompt('Новый токен (скопируйте, он больше не будет показан):', r.token);
   location.reload();
 }

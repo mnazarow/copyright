@@ -75,11 +75,6 @@ def runs(cell, color):
             if r.font.color and r.font.color.rgb and str(r.font.color.rgb) == color and r.bold]
 
 
-def markers(txt):
-    """части маркера из ячейки «Как в документе»: bold-фрагменты"""
-    return
-
-
 no_page, no_red, no_green, no_note = [], [], [], []
 bad_type, fake, comment, same, notfound = [], [], [], [], []
 for i, row in enumerate(t.rows[1:], 1):
@@ -110,13 +105,11 @@ for i, row in enumerate(t.rows[1:], 1):
     # (там меняется только пробел — это неразрывный пробел, отметить нечем, кроме пометки в пояснении)
     if c[4].text.strip() == c[3].text.strip() and "неразрывн" not in c[5].text.lower():
         same.append(i)
-    # маркер должен быть найден внутри своей цитаты
-    src, fx = c[3].text, c[4].text
-    for cell, text in ((c[3], src), (c[4], fx)):
-        for r in cell.paragraphs[0].runs:
-            if r.font.color and r.font.color.rgb and r.bold and r.text.strip() and r.text not in text:
-                notfound.append((i, r.text[:25]))
+    # Сверяем выдачу с исходными цитатами, включая текст вне подсветки.
     f = F[i - 1] if i - 1 < len(F) else {}
+    for key, col in (("src", c[3].text), ("fix", c[4].text)):
+        if col != str(f.get(key, "")).replace("\r", "\n"):
+            notfound.append((i, "текст ячейки не совпадает с " + key))
     for key, col in (("bad", c[3].text), ("good", c[4].text)):
         mk = str(f.get(key, ""))
         if mk and mk not in {"—", "-", "–"}:
@@ -179,10 +172,7 @@ else:
     chk("цитаты привязаны к верным страницам PDF", False, "нет dump.json — сначала запусти extract.py")
 
 cand_missing = []
-dump = None
-if os.path.exists(DUMP):
-    with open(DUMP, encoding="utf-8") as stream:
-        dump = json.load(stream)
+if dump is not None:
     hay = re.sub(r"[\s\u00a0]+", "", " ".join(f["src"] for f in F) + " " +
                  " ".join(str(r.get("text", "")) for r in REJ))
     cands = set(dump.get("mixed_alphabet_tokens", {}).keys())

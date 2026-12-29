@@ -1,0 +1,14 @@
+{
+  "name": "korrektor-ui-tests",
+  "private": true,
+  "scripts": {
+    "test": "cd ../.. && node tests/js/coverage.js && node tests/js/browser.js"
+  },
+  "devDependencies": {
+    "istanbul-lib-coverage": "3.2.2",
+    "istanbul-lib-instrument": "6.0.3",
+    "istanbul-lib-report": "3.0.1",
+    "istanbul-reports": "3.2.0",
+    "playwright": "1.62.1"
+  }
+}

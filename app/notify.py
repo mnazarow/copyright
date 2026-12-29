@@ -5,6 +5,7 @@ import hmac
 import html
 import json
 import os
+import re
 import smtplib
 import ssl
 import threading
@@ -23,10 +24,11 @@ PLACEHOLDERS = ("name", "pages", "findings", "density", "verify", "author", "dep
 
 def fill_template(tpl, values):
     """Подстановка {name} и т. п.; неизвестные фигурные скобки остаются как есть (без str.format — безопасно)."""
-    out = tpl
-    for k in PLACEHOLDERS:
-        out = out.replace("{" + k + "}", "" if values.get(k) is None else str(values.get(k)))
-    return out
+    def substitute(match):
+        value = values.get(match[1])
+        return "" if value is None else str(value)
+
+    return re.sub(r"\{(" + "|".join(PLACEHOLDERS) + r")\}", substitute, tpl)
 
 
 def link(st, path):
@@ -36,8 +38,12 @@ def link(st, path):
 
 def recipients(st):
     from .users import EMAIL_RE
-    return [x.strip() for x in (st.get("notify_to") or "").replace(",", "\n").replace(";", "\n").splitlines()
-            if EMAIL_RE.match(x.strip())]
+    unique = {}
+    for address in re.split(r"[,;\r\n]", st.get("notify_to") or ""):
+        address = address.strip()
+        if EMAIL_RE.match(address):
+            unique.setdefault(address.lower(), address)
+    return list(unique.values())
 
 
 def owner_email(owner_login):
@@ -71,9 +77,9 @@ def send_email(st, subject, text, html_body=None, to=None, attachments=None):
         srv = smtplib.SMTP_SSL(host, port, timeout=20, context=ctxs)
     else:
         srv = smtplib.SMTP(host, port, timeout=20)
+    with srv:
         if sec == "starttls":
             srv.starttls(context=ctxs)
-    with srv:
         if st.get("smtp_user"):
             srv.login(st["smtp_user"], st.get("smtp_password") or "")
         srv.send_message(msg)
@@ -113,9 +119,10 @@ def dispatch(st, event, subject, text, html_body, payload, owner=None, owner_tex
     res = {}
 
     def mail():
-        r = send_email(st, subject, text, html_body, recipients(st))
+        targets = recipients(st)
+        r = send_email(st, subject, text, html_body, targets)
         own = owner_email(owner)
-        if own and own not in recipients(st):           # автору — отдельным письмом, без списка внутренних адресатов
+        if own and own.lower() not in {addr.lower() for addr in targets}:           # автору — отдельным письмом, без списка внутренних адресатов
             if owner_text:
                 url = payload.get("url") if isinstance(payload, dict) else None
                 r2 = send_email(st, subject, owner_text, _html(owner_text, url, "Открыть отчет"), [own])

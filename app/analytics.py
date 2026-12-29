@@ -252,9 +252,10 @@ def _job_stats_disk(job, d, mt):
         try:
             with open(sp, encoding="utf-8") as fh:
                 state = json.load(fh)
-        except Exception:  # noqa
+            # Повреждение одного задания не должно отключать сводку остальных.
+            st = _stats_from_state(state)
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError, KeyError):
             return None
-        st = _stats_from_state(state)
         st["_mtime"] = mt
         st["_version"] = version
         try:
@@ -267,15 +268,19 @@ def _job_stats_disk(job, d, mt):
     if job.get("finished") and start:
         try:
             dur = max(0.0, (dt.datetime.fromisoformat(job["finished"]) - dt.datetime.fromisoformat(start)).total_seconds())
-        except ValueError:
+        except (ValueError, TypeError):
             dur = None
     tp = os.path.join(d, "timing.json")
     st["stages"] = []
     if os.path.exists(tp):
         try:
             with open(tp, encoding="utf-8") as fh:
-                st["stages"] = json.load(fh)
-        except Exception:  # noqa
+                st["stages"] = [
+                    row for row in json.load(fh)
+                    if isinstance(row, dict) and isinstance(row.get("step"), str)
+                    and type(row.get("sec")) in (float, int) and 0 <= row["sec"] < math.inf
+                ]
+        except (OSError, TypeError, ValueError):
             pass
     st.update(author=job.get("author") or "", department=job.get("department") or "", owner=job.get("owner") or "",
               doc_type=job.get("doc_type") or "")
@@ -799,9 +804,8 @@ def linfit(ys):
     n = len(pts)
     mx = sum(p[0] for p in pts) / n
     my = sum(p[1] for p in pts) / n
+    # Не меньше двух различных индексов enumerate, значит разброс по x положителен.
     sxx = sum((p[0] - mx) ** 2 for p in pts)
-    if not sxx:
-        return None
     b = sum((p[0] - mx) * (p[1] - my) for p in pts) / sxx
     return my - b * mx, b
 

@@ -11,7 +11,7 @@ def apply(src, edits):
         if not isinstance(op, dict):
             return None
         i, old, new = op.get("start"), op.get("old"), op.get("new")
-        if (not isinstance(i, int) or i < cursor or not isinstance(old, str) or not old
+        if (not isinstance(i, int) or isinstance(i, bool) or i < cursor or not isinstance(old, str) or not old
                 or not isinstance(new, str) or not new or not src.startswith(old, i)):
             return None
         result.extend((src[cursor:i], new))

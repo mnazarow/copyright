@@ -44,7 +44,7 @@ def _code(secret, counter):
 def check_code(secret, code, last=0, window=1, now=None):
     """→ номер шага времени, если код верен и не использовался (защита от повтора), иначе None."""
     code = "".join(ch for ch in str(code or "") if ch.isdigit())
-    if len(code) != DIGITS or not secret:
+    if len(code) != DIGITS or not code.isascii() or not secret:
         return None
     t = int((now or time.time()) // STEP)
     for step in range(t - window, t + window + 1):

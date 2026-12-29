@@ -239,6 +239,20 @@ function kNote(t, text) {
   try { var n = t.insertionPoints[0].notes.add(); n.texts[0].contents = text; return true; } catch (e) { return false; }
 }
 
+function kAnnotate(t, condition, note, log, head) {
+  // Недоступное условие не мешает оставить заметку и не отменяет уже записанную правку.
+  var marked = false;
+  if (condition) {
+    try { t.applyConditions([condition], false); marked = true; }
+    catch (e) { log.push(head + ": не удалось отметить — " + e); }
+  }
+  if (note) {
+    if (kNote(t, note)) { marked = true; }
+    else { log.push(head + ": не удалось добавить заметку"); }
+  }
+  return marked;
+}
+
 function kAsk() {
   var d = app.dialogs.add({name: "Корректор: правки в макете", canCancel: true});
   var col = d.dialogColumns.add();
@@ -313,19 +327,18 @@ function kRun(opt) {
           cnt.ambiguous++; log.push(head + ": адрес изменился — не изменено"); continue;
         }
         t.contents = it.good;
-        if (it.good.length > 0) {
+      } catch (e) { cnt.missing++; log.push(head + ": ошибка замены — " + e); continue; }
+      cnt.fixed++; log.push(head + " → «" + it.good + "»: исправлено");
+      if (it.good.length > 0 && (cFixed || opt.note)) {
+        try {
           var nt = story.characters.itemByRange(start, start + it.good.length - 1);
-          if (cFixed) { nt.applyConditions([cFixed], false); }
-          if (opt.note) { kNote(nt, "Корректор, № " + it.n + ": было «" + it.bad + "». " + it.note); }
-        }
-        cnt.fixed++; log.push(head + " → «" + it.good + "»: исправлено");
-      } catch (e) { cnt.missing++; log.push(head + ": ошибка замены — " + e); }
+          kAnnotate(nt, cFixed, opt.note && ("Корректор, № " + it.n + ": было «" + it.bad + "». " + it.note), log, head);
+        } catch (e2) { log.push(head + ": не удалось получить диапазон для отметки — " + e2); }
+      }
+    } else if (kAnnotate(t, cCheck, opt.note && ("Корректор, № " + it.n + ": " + it.note), log, head)) {
+      cnt.marked++; log.push(head + ": отмечено для проверки");
     } else {
-      try {
-        if (cCheck) { t.applyConditions([cCheck], false); }
-        if (opt.note) { kNote(t, "Корректор, № " + it.n + ": " + it.note); }
-        cnt.marked++; log.push(head + ": отмечено для проверки");
-      } catch (e2) { log.push(head + ": не удалось отметить — " + e2); }
+      log.push(head + ": оставлено без отметки. " + it.note);
     }
   }
   return {cnt: cnt, log: log};

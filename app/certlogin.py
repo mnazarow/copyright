@@ -88,9 +88,12 @@ def identify(request, st):
     if not u and st.get("cert_autocreate"):
         if not users.LOGIN_RE.match(login or "") or users.get(login):
             return None, f"не удалось создать учетную запись: логин «{login}» не подходит или занят"
-        u = users.save(login, dn.get("CN", "")[:120], st.get("cert_default_role") or "author", None, source="cert",
-                       email=dn.get("EMAILADDRESS", "") if users.EMAIL_RE.match(dn.get("EMAILADDRESS", "")) else "",
-                       department=dn.get("OU", "")[:120])
+        try:
+            u = users.save(login, dn.get("CN", "")[:120], st.get("cert_default_role") or "author", None, source="cert",
+                           email=dn.get("EMAILADDRESS", "") if users.EMAIL_RE.match(dn.get("EMAILADDRESS", "")) else "",
+                           department=dn.get("OU", "")[:120], external=True)
+        except ValueError as e:
+            return None, str(e)
     if not u:
         return None, "учетная запись для этого сертификата не найдена — обратитесь к администратору"
     if not u.get("active"):

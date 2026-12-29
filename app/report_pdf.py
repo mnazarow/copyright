@@ -117,7 +117,8 @@ def line_chart(d, x, y, w, h, labels, values, goal=None, title=""):
         d.text(x, y - 6, title, 9, True)
     vals = [v for v in values if v is not None]
     raw = max(vals + ([goal] if goal else []) + [1]) * 1.1
-    step_v = next(x for x in (0.5, 1, 2, 2.5, 5, 10, 20, 25, 50, 100, 200, 500, 1000, 10 ** 9) if raw / x <= 5)
+    steps = (0.5, 1, 2, 2.5, 5, 10, 20, 25, 50, 100, 200, 500, 1000)
+    step_v = next((x for x in steps if raw / x <= 5), raw / 5)
     top = step_v * 4 if raw <= step_v * 4 else step_v * 5
     ticks = round(top / step_v)
     left, bottom = x + 30, y + h - 18
@@ -131,7 +132,7 @@ def line_chart(d, x, y, w, h, labels, values, goal=None, title=""):
         return
     xs = [left + (cw * (i + 0.5) / n) for i in range(n)]
     step = max(1, n // 8)
-    for i, lab in enumerate(labels):
+    for i, lab in enumerate(labels[:n]):
         if i % step == 0:
             d.text(xs[i] - d.width(lab, 6.5) / 2, bottom + 11, lab, 6.5, color=MUTED)
     if goal:
@@ -354,7 +355,11 @@ def loop():
             st = core.load_settings()
             key = due(st, dt.datetime.now(), _read_mark(mark))
             if key and key != sent and failures.get(key, 0) < 6:
-                r = send(st)
+                try:
+                    r = send(st)
+                except Exception:  # noqa: BLE001 — сбой подготовки и сбой SMTP одинаково учитываются в лимите
+                    core.log.exception("не удалось отправить отчет для руководства")
+                    r = "ошибка отправки"
                 if r == "ok":
                     sent = key
                     _write_mark(mark, key)

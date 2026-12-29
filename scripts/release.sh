@@ -17,7 +17,7 @@ patterns = (
     "app/static/fonts/*.woff2", "app/static/fonts/*.ttf", "app/static/fonts/LICENSE*.txt",
     "docs/*.md", "docs/images/*.png", "docs/diagrams/*.mmd",
     "docs/Корректор_документация.docx", "docs/Корректор_документация.pdf",
-    "scripts/*.sh", "scripts/*.py", "tests/*.py", "tests/coverage.ini", "tests/js/*.js",
+    "scripts/*.sh", "scripts/*.py", "tests/*.py", "tests/coverage.ini", "tests/js/*.js", "tests/js/*.json",
 )
 dest.mkdir(mode=0o755)
 for pattern in patterns:

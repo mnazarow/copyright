@@ -6,6 +6,7 @@
 """
 import os
 import secrets
+import tempfile
 
 MAGIC = b"KORREKTOR-ENC1\n"
 CHUNK = 1 << 20
@@ -51,7 +52,7 @@ def encrypt_file(src, dst, password):
 
 
 def decrypt_file(src, dst, password):
-    """Расшифровывает src в dst. CryptoError — неверный пароль или файл поврежден (dst удаляется)."""
+    """Заменяет dst только после проверки тега GCM. При ошибке удаляется только временный файл."""
     if not password:
         raise CryptoError("копия зашифрована, а пароль резервных копий не задан (Настройки → «Система»)")
     Cipher, algorithms, modes, _ = _lib()
@@ -68,18 +69,20 @@ def decrypt_file(src, dst, password):
         fi.seek(head)
         dec = Cipher(algorithms.AES(_key(password, salt)), modes.GCM(nonce, tag)).decryptor()
         left = size - head - 16
+        fd, tmp = tempfile.mkstemp(prefix=".restore-decrypt-", dir=os.path.dirname(os.path.abspath(dst)))
         try:
-            with open(dst, "wb") as fo:
+            with os.fdopen(fd, "wb") as fo:
                 while left > 0:
                     chunk = fi.read(min(CHUNK, left))
                     if not chunk:
-                        break
+                        raise CryptoError("чтение резервной копии прервано")
                     left -= len(chunk)
                     fo.write(dec.update(chunk))
                 fo.write(dec.finalize())
-        except Exception as e:
+            os.replace(tmp, dst)
+        except BaseException as e:
             try:
-                os.remove(dst)
+                os.remove(tmp)
             except OSError:
                 pass
             if e.__class__.__name__ == "InvalidTag":
