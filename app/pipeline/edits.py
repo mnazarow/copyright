@@ -76,10 +76,16 @@ def for_export(f):
     return quote, ops
 
 
+def scan_layout_hint(f):
+    """Для верстки скана достаточно указания на знак или разрыв. OCR может исказить сам номер."""
+    return (f.get("ocr") and not f.get("edited")
+            and f.get("rule") in ("list_end", "designation_break", "line_break"))
+
+
 def explanation(f):
     """Текст примечания Word и заметки InDesign с пунктуацией самой цитаты."""
     text = f"{(f.get('type') or '').rstrip('.')}. "
-    if f.get("type") != AUTHOR and f.get("fix") not in (None, "", "—"):
+    if not scan_layout_hint(f) and f.get("type") != AUTHOR and f.get("fix") not in (None, "", "—"):
         fix = f["fix"].rstrip()
         if f.get("source_quote") and f["source_quote"] != f.get("src"):
             quote, ops = for_export(f)

@@ -349,7 +349,8 @@ def _annotate(doc, findings, out_path):
             cur = {"no": f["page"], "page": pg, "tp": pg.get_textpage(flags=SEARCH_FLAGS)}
         page = cur["page"]
         rects = _rects(cur, f)
-        text = (f"№ {i}. {f['type']}\nКак правильно: {f['fix']}\n{f['note']}").replace(" ", " ")
+        hint = "" if edits.scan_layout_hint(f) else f"Как правильно: {f['fix']}\n"
+        text = (f"№ {i}. {f['type']}\n{hint}{f['note']}").replace(" ", " ")
         if rects:
             an = page.add_highlight_annot(rects)
             an.set_colors(stroke=(1, 0.85, 0) if f["type"] != "Требует проверки автором" else (0.55, 0.8, 1))

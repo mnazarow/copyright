@@ -76,6 +76,31 @@ def test_background_does_not_hide_native_text(tmp_path, monkeypatch):
     assert state["findings"][0]["fix"] == "Длина 100\xa0мм."
 
 
+def test_scan_annotation_explains_the_change_without_copying_ocr_errors(tmp_path, monkeypatch):
+    _scan(tmp_path, "Стр. 1")
+
+    def ocr(page, **kwargs):
+        for i, text in enumerate(("Согласно ТУ 27.51,25-010-", "5615385-2018", "▪ Открыть кран.", "▪ Закрыть кран.")):
+            page.insert_text((45, 100 + i * 14), text, fontname="dv", fontfile=FONT)
+        return page.get_textpage()
+
+    monkeypatch.setattr(pymupdf.Page, "get_textpage_ocr", ocr)
+    state = _process(tmp_path, _rules(ocr_enabled=True, report_formats=["docx", "pdf_annot"]))
+    assert state["verify"]["ok"]
+    code, point = sorted(state["findings"], key=lambda f: f["rule"])
+    assert code["rule"] == "designation_break" and point["rule"] == "list_end"
+    assert all(f["ocr"] and "OCR" in f["clause"] and not edits.plan(f) for f in (code, point))
+    assert "27.51,25" in code["src"] and "27.51,25" not in edits.explanation(code)
+    with pymupdf.open(tmp_path / state["verify"]["files"]["pdf_annot"]) as pdf:
+        page = pdf[0]
+        notes = [a.info["content"] for a in page.annots()]
+    assert len(notes) == 2 and all("Как правильно" not in note and "27.51,25" not in note for note in notes)
+    assert any("точка с запятой" in note for note in notes)
+    assert any("Обозначение разорвано" in note for note in notes)
+    corrected = dict(code, edited=True, fix="ТУ 27.51.25-010-5615385-2018")
+    assert corrected["fix"] in edits.explanation(corrected)
+
+
 @pytest.mark.parametrize("text", ["1200 3450", "100 мм", "100 В", "3.5кВт"])
 def test_ocr_number_table_is_readable(text):
     assert preflight._readable_ocr([{"text": text, "y": 120, "height": 12}], 760, {})

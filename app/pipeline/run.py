@@ -771,8 +771,12 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
     for i, f in enumerate(findings, 1):
         f.setdefault("status", "new")
         f["id"] = i
-        if idx.pages.get(f["page"], {}).get("ocr"):
+        locations = [f, *f.get("occurrences", [])]
+        if any(idx.pages.get(p, {}).get("ocr") for loc in locations
+               for p in (loc["page"], (loc.get("break_tail") or {}).get("page"))):
             # Исправление сканированного текста требует сверки с оригиналом.
+            f["ocr"] = True
+            f["clause"] += " (OCR)"
             f["manual"] = True
             f["edits"] = []
     by_src = {}
