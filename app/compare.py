@@ -13,6 +13,7 @@ import os
 import re
 
 from . import analytics, batch, core, reports
+from .pipeline.autofix import STD, _in_code
 from .pipeline.common import PairCache, norm, safe_dpi
 from .pipeline.preflight import has_text
 
@@ -35,7 +36,8 @@ def page_texts(jid, *, headers=True, state=None):
             # На непрочитанном скане могут остаться заголовок и подписи к иллюстрациям.
             page = pg if headers else dict(pg, head=[], foot=[])
             text = page.get("head", []) + [ln["text"] for ln in page["lines"]] + page.get("foot", [])
-            pages.append(" ".join(text) if pg["pdf_page"] not in unread and has_text(page) else "")
+            # В языковой сверке отдельные подписи «1» и «200 мм» не образуют «1 200 мм».
+            pages.append((" " if headers else "\n").join(text) if pg["pdf_page"] not in unread and has_text(page) else "")
     except (OSError, ValueError, TypeError):
         return []
     return pages if any(line.strip() for line in pages) else []
@@ -58,6 +60,20 @@ def still_there(f, raw, normed, flat=None):
     if f.get("rule") == "dspace":
         # Две буквы вокруг двойного пробела встречаются и в других словах.
         return (f.get("src") or bad) in raw and bool(bad)
+    if len(nb) >= 2 and re.search(r"\d", bad) and bad[0].isalnum() and bad[-1].isalnum():
+        # «5мм» не совпадает с «15мм», «2,5мм» или «SPL-5мм», а «А1» — с «А10».
+        if nb not in normed:
+            return False
+        flat = flat if flat is not None else re.sub(r"[ \t]+", " ", raw)
+        needle = re.escape(re.sub(r"[ \t]+", " ", bad))
+        bounded = rf"(?<!\w)(?<!\d[.,])(?<![^\W\d_][-‑/]){needle}(?!\w|[./‑-]\w|,\d)"
+        for m in re.finditer(bounded, flat, 0 if exact else re.IGNORECASE):
+            if bad[0].isdigit() and _in_code(flat, m.start()):
+                continue
+            if f.get("rule") == "range" and STD.search(flat[max(0, m.start() - 32):m.start()]):
+                continue
+            return True
+        return False
     if exact:
         flat = flat if flat is not None else re.sub(r"[ \t]+", " ", raw)
         return len(bad.strip()) >= 2 and (bad in raw or re.sub(r"[ \t]+", " ", bad) in flat)

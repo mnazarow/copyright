@@ -4,7 +4,7 @@ from collections import Counter
 
 import pymupdf
 
-from . import edits
+from . import diagram_ocr, edits
 from .common import Cancelled, safe_dpi, yo
 from .numbers import UNIT
 from .scripts.scan import LIST_MARK, PAGE_LABEL, large_image
@@ -252,6 +252,11 @@ def _ocr_lines(page, original):
                     first = ln["spans"][0]
                     if len(first["text"].strip()) == 1 and _solid_marker(page, first):
                         lines[-1]["bullet"] = True
+    refined = diagram_ocr.refine(page, original, lines)
+    if refined is not lines:
+        extra = _new_lines(refined, original)
+        if _readable_ocr(extra, d["height"], original):
+            return extra
     lines = _new_lines(lines, original)
     return lines if _readable_ocr(lines, d["height"], original) else []
 
@@ -336,22 +341,34 @@ def _in_line(rect, line):
     return line.contains(pymupdf.Point((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2))
 
 
+def _edge_distance(quad, line, end):
+    """Расстояние в высотах строки до конца (начала) текста с учётом направления надписи."""
+    direction = quad.ur - quad.ul if end else quad.ul - quad.ur
+    rect = quad.rect
+    if abs(direction.y) > abs(direction.x):
+        return abs(line.y1 - rect.y1 if direction.y > 0 else rect.y0 - line.y0) / line.width
+    return abs(line.x1 - rect.x1 if direction.x > 0 else rect.x0 - line.x0) / line.height
+
+
 def _list_rects(page, tp, f):
     anchors = f.get("anchors") or [f["anchor"]]
     # В многострочном пункте слова из bad могут попасть на разные строки.
-    # Последний знак определяем по правому краю именно той строки, где найден пункт.
-    marks = page.search_for(f["src"][-1], textpage=tp)
+    marks = page.search_for(f["src"][-1], textpage=tp, quads=True)
     result = []
     for anchor in anchors:
         line = pymupdf.Rect(anchor)
         if line.is_empty:
             continue
-        best = max((r for r in marks if _in_line(r, line)), key=lambda r: r.x1, default=None)
-        if best and abs(best.x1 - line.x1) < .6 * line.height:
-            result.append(best)
+        best = min((q for q in marks if _in_line(q.rect, line)), key=lambda q: _edge_distance(q, line, True), default=None)
+        if best and _edge_distance(best, line, True) < .6:
+            result.append(best.rect)
         else:
-            # На скане нет текстового слоя. Координаты дал OCR.
-            result.append(pymupdf.Rect(max(line.x0, line.x1 - .55 * line.height), line.y0, line.x1, line.y1))
+            # OCR сохраняет координаты до поворота. Если строка направлена вдоль
+            # оси Y, находим правый край на экране и возвращаем его в координаты PDF.
+            vertical = line.height > line.width and page.rotation in (90, 270)
+            view = line * page.rotation_matrix if vertical else line
+            sign = pymupdf.Rect(max(view.x0, view.x1 - .55 * view.height), view.y0, view.x1, view.y1)
+            result.append(sign * page.derotation_matrix if vertical else sign)
     return result
 
 
@@ -395,12 +412,11 @@ def _break_rects(cur, f):
         # Стандартный поиск склеит слово на стыке строк и потеряет сам дефис.
         if "physical" not in cur:
             cur["physical"] = cur["page"].get_textpage(flags=SEARCH_FLAGS & ~pymupdf.TEXT_DEHYPHENATE)
-        hits = cur["page"].search_for(part["text"].replace(" ", " "), textpage=cur["physical"])
-        within = (r for r in hits if _in_line(r, line))
-        best = (max(within, key=lambda r: r.x1, default=None) if part["end"]
-                else min(within, key=lambda r: r.x0, default=None))
+        hits = cur["page"].search_for(part["text"].replace(" ", " "), textpage=cur["physical"], quads=True)
+        within = (q for q in hits if _in_line(q.rect, line))
+        best = min(within, key=lambda q: _edge_distance(q, line, part["end"]), default=None)
         if best:
-            rects.append(best)
+            rects.append(best.rect)
     return rects
 
 
@@ -436,6 +452,10 @@ def _rects(cur, f):
             continue
         if rects:
             return rects[:4]
+    # Обозначение на схеме может целиком занимать строку скана. Для части
+    # длинной строки координаты каждого символа по рамке восстановить нельзя.
+    if anchor and f.get("ocr") and f.get("bad") == f["src"]:
+        return [anchor]
     return []
 
 
@@ -461,9 +481,10 @@ def _annotate(doc, findings, out_path):
             continue
         if cur["no"] != f["page"]:
             pg = doc[f["page"] - 1]
-            cur = {"no": f["page"], "page": pg, "tp": pg.get_textpage(flags=SEARCH_FLAGS)}
+            cur = {"no": f["page"], "page": pg, "tp": pg.get_textpage(flags=SEARCH_FLAGS),
+                   "bounds": pg.rect * pg.derotation_matrix, "notes": 0}
         page = cur["page"]
-        rects = _rects(cur, f)
+        rects = [r for r in (rect & cur["bounds"] for rect in _rects(cur, f)) if not r.is_empty]
         hint = "" if edits.scan_layout_hint(f) else f"Как правильно: {f['fix']}\n"
         text = (f"№ {i}. {f['type']}\n{hint}{f['note']}").replace(" ", " ")
         if rects:
@@ -473,7 +494,14 @@ def _annotate(doc, findings, out_path):
             an.update()
             placed.add(i)
         else:
-            an = page.add_text_annot(pymupdf.Point(20, 20 + (i % 30) * 14), text)
+            # Значок примечания занимает 16 × 16 пт. Раскладываем по видимой
+            # области листа, независимо от нумерации на предыдущих страницах.
+            rows = max(1, int(page.rect.height // 18))
+            cols = max(1, int(page.rect.width // 18))
+            column, row = divmod(cur["notes"], rows)
+            point = pymupdf.Point(1 + 18 * (column % cols), 1 + 18 * row)
+            an = page.add_text_annot(point * page.derotation_matrix, text)
+            cur["notes"] += 1
             an.set_info(title=f"Корректор, № {i}")
             an.update()
     doc.save(out_path, garbage=3, deflate=True)

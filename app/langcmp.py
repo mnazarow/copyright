@@ -13,7 +13,7 @@ from collections import Counter
 from . import core
 from .compare import page_texts
 from .pipeline.common import PairCache
-from .pipeline.numbers import NUM_EN, NUM_RU, matched_number
+from .pipeline.numbers import NUM_EN, NUM_RU, SPACE, matched_number
 from .pipeline.products import TOKEN
 from .pipeline.products import norm as anorm
 
@@ -22,13 +22,29 @@ UNITS = [  # (класс, регулярное выражение единицы
     ("л/мин", r"л\s?/\s?мин|l\s?/\s?min|lpm"), ("л/с", r"л\s?/\s?с|l\s?/\s?s"), ("бар", r"бар|bar"),
     ("МПа", r"МПа|MPa"), ("кПа", r"кПа|kPa"), ("Па", r"Па|Pa"), ("мм", r"мм|mm"), ("см", r"см|cm"), ("м", r"м|m"),
     ("кг", r"кг|kg"), ("л", r"л|l|L"), ("°C", r"°\s?[CС]"), ("В", r"В|V"), ("А", r"А|A"),
-    ("Гц", r"Гц|Hz"), ("об/мин", r"об\s?/\s?мин|rpm|min-1|min⁻¹"), ("дБ", r"дБ\(?А?\)?|dB\(?A?\)?"),
+    ("Гц", r"Гц|Hz"), ("об/мин", r"об\s?/\s?мин|rpm|(?:мин|min)(?:[-−]1|⁻¹)"), ("дБ", r"дБ\(?А?\)?|dB\(?A?\)?"),
     ("%", r"%"), ("ч", r"ч|h"), ("мин", r"мин|min"),
+    ("м3/с", r"м[3³]\s?/\s?с|m[3³]\s?/\s?s"), ("м3/мин", r"м[3³]\s?/\s?мин|m[3³]\s?/\s?min"),
+    ("м²", r"[мm][²2]"), ("м³", r"[мm][³3]"), ("мм²", r"(?:мм|mm)[²2]"),
+    ("мм³", r"(?:мм|mm)[³3]"), ("см²", r"(?:см|cm)[²2]"), ("см³", r"(?:см|cm)[³3]"),
+    ("мл", r"мл|m[lL]"), ("кВ", r"кВ|kV"), ("мВ", r"мВ|mV"), ("мА", r"мА|mA"),
+    ("мкм", r"мкм|[µμu]m"), ("кГц", r"кГц|kHz"), ("МГц", r"МГц|MHz"), ("Н·м", r"Н[·⋅]м|N[·⋅]m"),
 ]
 UNIT_RX = "|".join(f"(?P<u{i}>{rx})" for i, (_, rx) in enumerate(UNITS))
 
 
 _CYR, _LAT = re.compile(r"[А-Яа-яЁё]"), re.compile(r"[A-Za-z]")
+# Сначала защищаем обозначения. В «SPL-1010 В комплекте» нет напряжения 1010 В.
+_REFERENCE = re.compile(
+    r"(?<![\w./-])(?:"
+    r"(?:(?i:поз|pos|item|no)(?:\.\s*|\s+)|№\s*)(?P<position>\d+)(?![.,]\d)|"
+    r"(?P<prefix>DN|PN|ГОСТ|GOST|DIN|ISO|IEC|ТУ|TU)\s*(?P<number>\d+(?:[.–-]\d+)*)|"
+    r'(?P<thread>G\s*\d+(?:/\d+|(?=\s*[″"])))|'
+    r"(?=[\w./-]{0,39}[A-ZА-ЯЁ])(?=[\w./-]{0,39}\d)"
+    r"[A-Za-zА-Яа-яЁё](?:[\w./-]|(?<=\d),(?=\d)){0,38}[A-Za-zА-Яа-яЁё0-9]"
+    r")(?![\w/-])"
+)
+_DIMENSION_X = re.compile(r"(?<=\d)[xXхХ](?=\d+(?:[.,]\d+)?(?:[xXхХ×]\d+(?:[.,]\d+)?){0,2}\s*(?:мм|см|м|mm|cm|m)\b)")
 
 
 def lang_of(text):
@@ -43,7 +59,12 @@ def _canon(match, lang):
     v = matched_number(match, lang)
     if v is None:
         return None
-    return f"{v or 0:.6f}".rstrip("0").rstrip(".")
+    # matched_number определяет знак у диапазонов. Саму запись не округляем до float:
+    # иначе сливаются мелкие значения и длинные цифровые артикулы.
+    raw = re.sub(SPACE, "", match[1]).lstrip("+−-").replace(",", "" if lang == "en" else ".")
+    whole, _, fraction = raw.partition(".")
+    magnitude = ((whole.lstrip("0") or "0") + "." + fraction).rstrip("0").rstrip(".")
+    return ("-" if v < 0 else "") + magnitude
 
 
 def _blank(text, spans):
@@ -64,6 +85,20 @@ def _blank(text, spans):
 
 def extract(text, lang):
     """→ (значения с единицами, числа без единиц, обозначения) — счетчики."""
+    text = text.replace("‑", "-").replace("‐", "-")
+    models, plain, refs = Counter(), Counter(), []
+    for m in _REFERENCE.finditer(text):
+        if m["position"]:
+            plain[m["position"]] += 1
+        elif m["prefix"]:
+            prefix = {"ГОСТ": "GOST", "ТУ": "TU"}.get(m["prefix"], m["prefix"])
+            models[prefix + m["number"].replace("–", "-")] += 1
+        elif m["thread"]:
+            models[anorm(m[0])] += 1
+        else:
+            models[anorm(m[0].replace(",", "."))] += 1
+        refs.append(m.span())
+    text = _DIMENSION_X.sub("×", _blank(text, refs))
     num = NUM_RU if lang == "ru" else NUM_EN
     rx = re.compile(rf"(?<![\w.,])({num})\s?(?:{UNIT_RX})(?![\w])")
     with_units, spans = Counter(), []
@@ -74,14 +109,13 @@ def extract(text, lang):
             with_units[(v, unit)] += 1
             spans.append((m.start(), m.end()))
     rest = _blank(text, spans)
-    models, mspans = Counter(), []
+    mspans = []
     for m in TOKEN.finditer(rest):                       # обозначения; числа внутри них не считаются отдельно
         tok = m.group(0)
         mspans.append((m.start(), m.end()))
         if any(c.isupper() for c in tok) and re.search(r"[A-ZА-Я]", tok):
             models[anorm(tok)] += 1
     rest = _blank(rest, mspans)
-    plain = Counter()
     for m in re.finditer(rf"(?<![\w.,])({num})(?![\w]|[.,]\d)", rest):
         v = _canon(m, lang)
         if v is not None and v not in ("0", "1"):         # «1», «0» — слишком часто в тексте
@@ -120,7 +154,7 @@ def _compare(a, b, ja, jb):
         return None
     la, lb = lang_of(" ".join(pa)), lang_of(" ".join(pb))
     by_page = len(pa) == len(pb)
-    blocks = list(zip(range(1, len(pa) + 1), pa, pb)) if by_page else [(0, " ".join(pa), " ".join(pb))]
+    blocks = list(zip(range(1, len(pa) + 1), pa, pb)) if by_page else [(0, "\n".join(pa), "\n".join(pb))]
     rows, totals = [], Counter()
     for page, ta, tb in blocks:
         ea, eb = extract(ta, la), extract(tb, lb)
