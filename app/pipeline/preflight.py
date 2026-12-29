@@ -5,7 +5,7 @@ from collections import Counter
 import pymupdf
 
 from . import edits
-from .common import safe_dpi, yo
+from .common import Cancelled, safe_dpi, yo
 from .numbers import UNIT
 from .scripts.scan import LIST_MARK, PAGE_LABEL, large_image
 
@@ -51,10 +51,13 @@ def _body_text(lines, height, scan=False):
 
 def has_text(page):
     if page.get("ocr"):
-        return True
-    text = _body_text(page["lines"], page.get("page_height", 0), scan=page.get("big_image"))
+        return bool(_body_text(page["lines"], page.get("page_height", 0)))
+    image = page.get("big_image") or page.get("has_image")
+    text = _body_text(page["lines"], page.get("page_height", 0), scan=image)
     if page.get("big_image"):
         return len(text) >= 5 or bool(_MEASUREMENT.fullmatch(text))
+    if image:
+        return bool(text)
     return bool(text) or any(s.strip() and not s.strip().isdecimal() and not PAGE_LABEL.fullmatch(s.strip())
                              for key in ("head", "foot") for s in page.get(key, []))
 
@@ -86,8 +89,22 @@ def _new_lines(lines, original):
 def _readable_ocr(lines, height, original):
     """Одиночные знаки на фотографии и распознанный номер страницы не подтверждают чтение скана."""
     margins = {s.casefold().strip() for key in ("head", "foot") for s in original.get(key, [])}
-    body = [r for r in lines if .08 * height <= r["y"] + r["height"] / 2 <= .92 * height
-            and r["text"].casefold().strip() not in margins]
+    body = []
+    edge = [[], []]
+    for row in lines:
+        text = row["text"].strip()
+        if text.casefold() in margins:
+            continue
+        center = row["y"] + row["height"] / 2
+        if .08 * height <= center <= .92 * height:
+            body.append(row)
+        elif (row.get("bullet") or LIST_MARK.match(text)) and _WORD.search(text):
+            edge[center > .92 * height].append(row)
+    # На коротком скане весь список бывает в верхних 8% листа. Одиночную
+    # строку колонтитула или номер страницы по-прежнему не засчитываем.
+    for group in edge:
+        if len(group) >= 2:
+            body.extend(group)
     text = _body_text(body, height)
     if _MEASUREMENT.fullmatch(text):
         return True
@@ -102,7 +119,8 @@ def _readable_ocr(lines, height, original):
 
 def _preflight(doc, st, dump):
     res = {"fonts_not_embedded": [], "low_dpi": [], "page_sizes": {}, "scans": [], "empty": dump.get("empty_pages", []),
-           "placeholders": sorted({r["page"] for r in dump.get("placeholders", [])}), "items": [], "curves": []}
+           "placeholders": sorted({r["page"] for r in dump.get("placeholders", [])}), "items": [], "curves": [],
+           "vector_pages": []}
     sizes = Counter()
     fonts = {}
     technical = st.get("preflight_enabled", True)
@@ -127,11 +145,16 @@ def _preflight(doc, st, dump):
         boxes = _image_boxes(page) if imgs and (min_dpi or "big_image" not in source) else []
         if "big_image" not in source:
             source["big_image"] = large_image((r for r, _, _ in boxes), page.cropbox.width, page.cropbox.height)
-        if source["big_image"] and not has_text(source):
+        source.setdefault("has_image", bool(imgs))
+        if (source["big_image"] or source["has_image"]) and not has_text(source):
             res["scans"].append(pno)
-        if technical and not imgs and len(_body_text(source["lines"], page.cropbox.height)) < 5:
+        elif (not source["has_image"] and pno not in res["empty"]
+              and not _body_text(source["lines"], page.cropbox.height, scan=True)):
             try:
-                curves = sum(1 for dr in page.get_drawings() if "f" in (dr.get("type") or "")
+                drawings = page.get_drawings()
+                if drawings:
+                    res["vector_pages"].append(pno)
+                curves = sum(1 for dr in drawings if "f" in (dr.get("type") or "")
                              for it in dr["items"] if it[0] == "c")
                 if curves >= 150:                 # много залитых кривых без текста — буквы переведены в кривые
                     res["curves"].append(pno)
@@ -157,19 +180,19 @@ def _preflight(doc, st, dump):
         worst = min(x["dpi"] for x in res["low_dpi"])
         it.append(f"Изображения ниже {min_dpi} dpi: стр. {', '.join(map(str, pages[:20]))} (минимум {worst} dpi)")
     if res["curves"]:
-        it.append("Текст переведен в кривые (нет текстового слоя, страница не проверялась): стр. "
+        it.append("Возможен текст в кривых на стр. "
                   + ", ".join(map(str, res["curves"][:30])))
     if res["scans"]:
-        it.append("Крупное изображение без основного текста на стр. " + ", ".join(map(str, res["scans"])))
+        it.append("Изображение без основного текстового слоя на стр. " + ", ".join(map(str, res["scans"])))
     return res
 
 
-def ocr_pages(pdf_path, pages, dump, log):
+def ocr_pages(pdf_path, pages, dump, log, should_stop=None):
     """Распознает страницы-сканы Tesseract и добавляет их строки в dump."""
     if not pages:
         return []
     with pymupdf.open(pdf_path) as doc:
-        return _ocr_pages(doc, pages, dump, log)
+        return _ocr_pages(doc, pages, dump, log, should_stop)
 
 
 def _solid_marker(page, span):
@@ -205,49 +228,85 @@ def _mark_logo_rows(lines):
                 row["ocr_logo_row"] = True
 
 
-def _ocr_pages(doc, pages, dump, log):
+def _ocr_lines(page, original):
+    # TextPage хранит слабую ссылку на Page. Объект должен жить до конца извлечения.
+    tp = page.get_textpage_ocr(language="rus+eng", dpi=safe_dpi(page, 300), full=True)
+    d = page.get_text("dict", textpage=tp)
+    lines = []
+    for bi, b in enumerate(d["blocks"]):
+        bl = b.get("lines", [])
+        for li, ln in enumerate(bl):
+            t = "".join(s["text"] for s in ln["spans"]).rstrip()
+            if t.strip():
+                x, y, right, bottom = ln["bbox"]
+                lines.append({"block": bi, "line": li, "y": round(y, 1), "text": t,
+                              "x": round(x, 1), "right": round(right, 1), "height": round(bottom - y, 1),
+                              "last": li == len(bl) - 1})
+                # В скане нет текстового слоя для поиска при пересборке. Для стыков
+                # строк сохраняем только два крайних слова, а не весь слой OCR.
+                words = [sp for sp in ln["spans"] if sp["text"].strip()]
+                for key, word in (("first_box", words[0]), ("last_box", words[-1])):
+                    if len(word["text"].split()) == 1:
+                        lines[-1][key] = [round(v, 1) for v in word["bbox"]]
+                if (len(t) == 1 or t[1].isspace()) and (t[0].isalpha() or t[0] in "|¦"):
+                    first = ln["spans"][0]
+                    if len(first["text"].strip()) == 1 and _solid_marker(page, first):
+                        lines[-1]["bullet"] = True
+    lines = _new_lines(lines, original)
+    return lines if _readable_ocr(lines, d["height"], original) else []
+
+
+def _ocr_page(page, original):
+    angle = page.rotation
+    if angle not in (90, 180, 270):
+        return _ocr_lines(page, original)
+    # В PDF поворот иногда задан поверх уже прямого скана. MuPDF возвращает
+    # координаты до поворота в обоих случаях. В документ ничего не записываем.
+    # Один сбой не отменяет другую попытку. Если текста нет в обеих,
+    # нужно сохранить ошибку движка для диагностики.
+    error = None
+    try:
+        normal = _ocr_lines(page, original)
+    except (RuntimeError, ValueError) as exc:
+        normal, error = [], exc
+    try:
+        page.set_rotation(0)
+        straight = _ocr_lines(page, original)
+    except (RuntimeError, ValueError):
+        if not normal:
+            raise
+        return normal
+    finally:
+        page.set_rotation(angle)
+    if error and not straight:
+        raise error
+
+    def score(rows):
+        return sum(len(w) for row in rows for w in _WORD.findall(row["text"]) if len(set(w.lower())) > 1)
+
+    return max((normal, straight), key=lambda rows: (bool(rows), score(rows)))
+
+
+def _ocr_pages(doc, pages, dump, log, should_stop=None):
     done, skipped, failed = [], [], []
     by_page = {p["pdf_page"]: p for p in dump["lines"]}
     dump["ocr"] = {"done": done, "skipped": skipped, "failed": failed}
     for pno in pages:
-        if by_page[pno].get("ocr"):
+        if should_stop and should_stop():
+            raise Cancelled()
+        p = by_page[pno]
+        if p.get("ocr") and has_text(p):
             done.append(pno)
             continue
         try:
-            # TextPage хранит слабую ссылку на Page. Объект должен жить до конца извлечения.
-            page = doc[pno - 1]
-            dpi = safe_dpi(page, 300)
-            tp = page.get_textpage_ocr(language="rus+eng", dpi=dpi, full=True)
-            d = page.get_text("dict", textpage=tp)
-        except MemoryError:
+            lines = _ocr_page(doc[pno - 1], p)
+        except (Cancelled, MemoryError):
             raise
         except Exception as e:  # noqa
             log(f"OCR: стр. {pno} не распознана ({e})")
             failed.append(pno)
             continue
-        lines = []
-        for bi, b in enumerate(d["blocks"]):
-            bl = b.get("lines", [])
-            for li, ln in enumerate(bl):
-                t = "".join(s["text"] for s in ln["spans"]).rstrip()
-                if t.strip():
-                    x, y, right, bottom = ln["bbox"]
-                    lines.append({"block": bi, "line": li, "y": round(y, 1), "text": t,
-                                  "x": round(x, 1), "right": round(right, 1), "height": round(bottom - y, 1),
-                                  "last": li == len(bl) - 1})
-                    # В скане нет текстового слоя для поиска при пересборке. Для стыков
-                    # строк сохраняем только два крайних слова, а не весь слой OCR.
-                    words = [sp for sp in ln["spans"] if sp["text"].strip()]
-                    for key, word in (("first_box", words[0]), ("last_box", words[-1])):
-                        if len(word["text"].split()) == 1:
-                            lines[-1][key] = [round(v, 1) for v in word["bbox"]]
-                    if (len(t) == 1 or t[1].isspace()) and (t[0].isalpha() or t[0] in "|¦"):
-                        first = ln["spans"][0]
-                        if len(first["text"].strip()) == 1 and _solid_marker(page, first):
-                            lines[-1]["bullet"] = True
-        p = by_page[pno]
-        lines = _new_lines(lines, p)
-        if not _readable_ocr(lines, d["height"], p):
+        if not lines:
             log(f"OCR: на стр. {pno} читаемый текст не найден")
             skipped.append(pno)
             continue

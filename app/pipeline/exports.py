@@ -19,8 +19,7 @@ def safe(v):
 
 def rows(findings):
     for i, f in enumerate(findings, 1):
-        yield [safe(x) for x in [i, f"стр. {f['page']}, {f['clause']}", f["type"], f["src"].replace(" ", " "),
-               f["fix"].replace(" ", " "), f["note"]]]
+        yield [safe(x) for x in [i, f"стр. {f['page']}, {f['clause']}", f["type"], f["src"], f["fix"], f["note"]]]
 
 
 def to_csv(findings, path):

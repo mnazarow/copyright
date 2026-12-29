@@ -9,18 +9,22 @@ import re
 from . import core, reports
 from .pipeline.autofix import nearest_address
 from .pipeline.common import AUTHOR, norm, yo
+from .pipeline.preflight import has_text
 
 PHONE = re.compile(r"\+7[\s(]*\d{3}[\s)]*\d{3}[\s-]?\d{2}[\s-]?\d{2}|\+998[\d\s]{9,13}")
 MAIL = re.compile(r"[\w.+%-]+@[\w.-]+\.\w+")
 ADDR = re.compile(r"(ул\.|пр-т|пр-кт|проспект|пер\.|ш\.|наб\.|мкр|вл\.|д\.\s*\d)")
 
 
-def load_dump(jid):
+def load_dump(jid, *, expected=None):
     p = os.path.join(core.job_dir(jid), "dump.json")
     if not os.path.exists(p):
         return None
-    with open(p, encoding="utf-8") as fh:
-        dump = json.load(fh)
+    with open(p, "rb") as fh:
+        raw = fh.read()
+    if expected and hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError(f"Изменен dump.json задания {jid}")
+    dump = json.loads(raw)
     if (not isinstance(dump, dict) or not isinstance(dump.get("lines"), list)
             or dump.get("pages_count", len(dump["lines"])) != len(dump["lines"])):
         raise ValueError(f"Неполный список страниц в dump.json задания {jid}")
@@ -37,7 +41,12 @@ def load_dump(jid):
 def _page_hash(p):
     text = " ".join(ln["text"] for ln in p["lines"])
     # Одинаковое отсутствие текста у двух фотографий или сканов не доказывает сходство.
-    return hashlib.sha1(text.encode("utf-8", "surrogatepass")).digest() if text.strip() else None
+    try:
+        if not text.strip() or not has_text(dict(p, head=[], foot=[])):
+            return None
+    except TypeError as exc:
+        raise ValueError(f"Повреждены координаты страницы {p['pdf_page']}") from exc
+    return hashlib.sha1(text.encode("utf-8", "surrogatepass")).digest()
 
 
 def _page_text(p):
@@ -139,7 +148,16 @@ def invalidate(batch):
 
 
 def _signature(jobs):
-    return [[j["id"], j.get("generation", 0), j["status"]] for j in jobs]
+    # Повторное извлечение текста меняет сравнение даже при прежнем составе пакета.
+    members = []
+    for j in jobs:
+        try:
+            stat = os.stat(os.path.join(core.job_dir(j["id"]), "dump.json"))
+            stamp = [stat.st_mtime_ns, stat.st_size, stat.st_ino]
+        except OSError:
+            stamp = None
+        members.append([j["id"], j.get("generation", 0), j["status"], stamp])
+    return members
 
 
 def _calculate(batch, jobs):

@@ -86,6 +86,15 @@ def validate_state(state):
             or not isinstance(files, dict) or not isinstance(cov.get("found", 0), int)
             or cov.get("found", 0) > len(state["findings"])):
         raise Conflict("Неполные данные отчета в state.json")
+    # В старых отчетах пары этих полей еще нет. Если она есть, соглашаться
+    # с противоречивым числом прочитанных страниц нельзя даже при 25/25.
+    if "checked_pages" in cov or "unread_pages" in cov:
+        checked, unread = cov.get("checked_pages"), cov.get("unread_pages")
+        if (type(checked) is not int or not isinstance(unread, list)
+                or any(type(p) is not int or not 1 <= p <= state["pages"] for p in unread)
+                or len(set(unread)) != len(unread) or checked + len(unread) != state["pages"]
+                or (unread and cov.get("partial") is not True)):
+            raise Conflict("Повреждены данные о прочитанных страницах в state.json")
     hashes = state.get("output_sha256")
     if "output_sha256" in state and (not isinstance(hashes, dict) or set(hashes) != set(files)
                                      or not all(isinstance(v, str) and len(v) == 64 for v in hashes.values())

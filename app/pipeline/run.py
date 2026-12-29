@@ -195,10 +195,18 @@ def make_meta(name, dump, findings, pf, st, ocr_done, scans):
         notes.append("серые заглушки на месте иллюстраций: стр. " + page_list(pf["placeholders"]))
     if ocr_done:
         notes.append("страницы-сканы распознаны OCR: " + page_list(ocr_done))
-    if set(scans) - set(ocr_done):
-        notes.append("сканы без распознанного текста: " + page_list(set(scans) - set(ocr_done)))
-    if pf and pf.get("curves"):
-        notes.append("текст в кривых, не проверялся: " + page_list(pf["curves"]))
+    disabled = (pf or {}).get("ocr_disabled", [])
+    failed = (pf or {}).get("ocr_failed", [])
+    skipped = set(scans) - set(ocr_done) - set(failed) - set(disabled)
+    curves = set((pf or {}).get("curves", [])) - set(ocr_done)
+    if disabled:
+        notes.append("OCR выключен для страниц " + page_list(disabled))
+    if failed:
+        notes.append("ошибка OCR на стр. " + page_list(failed))
+    if skipped:
+        notes.append("OCR не обнаружил надежного основного текста на стр. " + page_list(skipped))
+    if curves:
+        notes.append("возможен текст в кривых на стр. " + page_list(curves))
     if notes:
         vol += " (" + "; ".join(notes) + ")"
     hl = [f"Документ: {name}" + (f" — «{title}»" if title else "") + (f", версия {ver}" if ver else ""),
@@ -212,7 +220,7 @@ def make_meta(name, dump, findings, pf, st, ocr_done, scans):
     totals = f"Всего замечаний: {len(findings)} (из них ошибок — {len(findings) - a}, требует проверки автором — {a})"
     # шапка отчета: без «ё» (требование мастер-промпта, проверка 25) и без управляющих знаков (ломают DOCX)
     hl = [clean(yo(x)) for x in hl]
-    return {"header_lines": hl, "totals": totals, "summary": clean(yo(make_summary(findings, n, (pf or {}).get("curves"))))}
+    return {"header_lines": hl, "totals": totals, "summary": clean(yo(make_summary(findings, n, curves)))}
 
 
 CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
@@ -224,9 +232,9 @@ def clean(s):
 
 def make_summary(findings, pages, curves=None, coverage=None):
     coverage = coverage or {}
-    unread = coverage.get("unread_pages") or curves
+    unread = coverage.get("unread_pages", curves)
     if unread:
-        intro = (f"Проверка неполная. Текст не прочитан на страницах {page_list(unread)}. "
+        intro = (f"Проверка неполная. Нет доступного основного текста на страницах {page_list(unread)}. "
                  f"Страниц с доступным текстом — {pages - len(unread)} из {pages}")
     elif coverage.get("partial"):
         intro = f"Проверка неполная. Обработано страниц — {pages}"
@@ -326,7 +334,8 @@ def build_report(job_dir, state, st, log):
     coverage = state.setdefault("coverage", {})
     if "checked_pages" not in coverage:  # состояние, созданное до введения учета охвата
         pf = state.get("preflight") or {}
-        unread = sorted((set(pf.get("scans") or []) | set(pf.get("curves") or [])) - set(pf.get("ocr_done") or []))
+        targets = set(pf.get("scans") or []) | set(pf.get("curves") or []) | set(pf.get("vector_pages") or [])
+        unread = sorted((targets - set(pf.get("ocr_done") or [])) | set(pf.get("empty") or []))
         coverage.update(unread_pages=unread, checked_pages=max(0, state.get("pages", 0) - len(unread)),
                         partial=bool(unread or state.get("warnings")))
     found = len(state["findings"])
@@ -557,13 +566,13 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
         progress(0.18, "Технический контроль PDF")
         pf = stage("Технический контроль PDF", preflight.preflight, pdf, st, dump)
         if pf:
-            scans = pf["scans"]
+            scans = sorted(set(pf["scans"]) | set(pf.get("vector_pages", [])) | set(pf.get("curves", [])))
             log("Технический контроль: " + ("; ".join(pf["items"])[:800] if pf["items"] else "замечаний нет"))
             if scans and st.get("ocr_enabled"):
                 progress(0.2, "Распознавание страниц-сканов (OCR)")
                 log(f"OCR: распознаются страницы {page_list(scans)}")
                 ocr_done = stage("Распознавание страниц-сканов (OCR)", preflight.ocr_pages, pdf, scans, dump, log,
-                                 empty=[], quiet=True) or []
+                                 should_stop=should_stop, empty=[], quiet=True) or []
                 if ocr_done:
                     log(f"OCR: распознаны страницы {page_list(ocr_done)}")
                 if "ocr" in dump:
@@ -575,14 +584,14 @@ def process(job_dir, name, st, log, progress, job_id=0, status=None, should_stop
             if scans and st.get("ocr_enabled") and preflight.ocr_pages not in stage.completed:
                 failed = sorted(set(scans) - set(ocr_done))
             pf.update(ocr_done=ocr_done, ocr_failed=failed,
-                      ocr_skipped=sorted(set(scans) - set(ocr_done) - set(failed)))
+                      ocr_disabled=[] if st.get("ocr_enabled") else scans,
+                      ocr_skipped=sorted(set(scans) - set(ocr_done) - set(failed)) if st.get("ocr_enabled") else [])
             if failed:
                 warnings.append("ошибка OCR на стр. " + page_list(failed))
     unread = {p["pdf_page"] for p in dump["lines"] if not preflight.has_text(p)}
     unread.update(set(scans) - set(ocr_done))
-    unread.update((pf or {}).get("curves", []))
     if unread:
-        warnings.append("текст не прочитан на стр. " + page_list(unread))
+        warnings.append("нет доступного основного текста на стр. " + page_list(unread))
     style_res = None
     if st.get("style_enabled", True):
         progress(0.22, "Стандарт оформления: шрифты, кегли, цвета, поля")

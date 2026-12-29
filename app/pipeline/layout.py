@@ -345,6 +345,10 @@ def _continues(prev, current, kind, start, at=0):
         return False
     if at:
         return True  # граница страниц и отступ продолжения проверены в _continued_ending
+    # Повтор одного и того же перечня на соседних листах не превращает
+    # заключительный пункт первой копии в промежуточный.
+    if len(rows) >= 2 and [norm(r["text"]) for r in rows] == [norm(r["text"]) for r in following]:
+        return False
     if ("y" in rows[-1] and "y" in right and p.get("page_height") and q.get("page_height") and
             rows[-1]["y"] > .70 * p["page_height"] and right["y"] < .30 * q["page_height"]):
         return True

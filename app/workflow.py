@@ -121,7 +121,9 @@ def blockers(job, st=None, *, state=None, before_build=False):
     """Почему документ нельзя согласовать (настройки «Согласовывать только…»)."""
     if state is None:
         state = core.load_state(job["id"])
-    if not state or not isinstance(state.get("findings"), list):
+    try:
+        reports.validate_state(state)
+    except reports.Conflict:
         return ["состояние документа недоступно"]
     coverage = state.get("coverage") or {}
     if coverage.get("checked_pages") == 0 and coverage.get("unread_pages"):

@@ -199,9 +199,10 @@ for pno, page in enumerate(doc, 1):
         m = CLAUSE.match(ln["text"])
         if m: clause = m.group(1); break
     # Признак доступен и при отключенной проверке файла перед печатью.
-    big_image = large_image((b["bbox"] for b in d["blocks"] if b.get("type") == 1), w, h)
+    image_boxes = [b["bbox"] for b in d["blocks"] if b.get("type") == 1]
+    big_image = large_image(image_boxes, w, h)
     pages.append({"pdf_page": pno, "page": pno, "printed": printed, "clause_from": clause,
-                  "big_image": big_image,
+                  "big_image": big_image, "has_image": bool(image_boxes),
                   "head": head, "foot": foot, "lines": lines, "page_height": h,
                   "head_rows": head_rows, "foot_rows": foot_rows})
 
@@ -332,8 +333,14 @@ for pno, page in enumerate(doc, 1):
     txt = page.get_text().strip()
     imgs = page.get_images()
     drawings = page.get_drawings()                     # один раз на страницу (прежде — на каждую серую заливку)
-    if len(re.sub(r"\d", "", txt)) < 3 and not imgs and not drawings:
+    # Однотонная подложка под обрез не содержит текста. Короткие подписи
+    # и числа вроде «ТУ» или «100» сами по себе не делают страницу пустой.
+    background = (len(drawings) == 1 and drawings[0]["type"] == "f"
+                  and len(drawings[0]["items"]) == 1 and drawings[0]["items"][0][0] == "re"
+                  and drawings[0]["rect"].contains(page.rect * page.derotation_matrix))
+    if not txt and not imgs and not pages[pno - 1]["has_image"] and (not drawings or background):
         empty_pages.append(pno)
+        continue
     area = page.rect.width * page.rect.height
     img_rects = words = None                           # нужны только при найденной серой заливке
     for dr in drawings:

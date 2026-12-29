@@ -198,14 +198,23 @@ function kPoint(signs, it) {
     if (!s.boundary) { continue; }
     // Вместе со знаком мог измениться пробел у единицы измерения: «5л.» → «5 л;».
     // Учитываем только как запрет повторной замены, не как адрес новой правки.
-    if (s.completed && s.prefix.replace(/ /g, "").slice(-joined.length) === joined) { completed = true; }
+    if (s.completed && s.prefix.replace(/ /g, "").slice(-joined.length) === joined) {
+      completed = true;
+      var compact = it.marker + joined, head = s.prefix.split("| ").pop();
+      if (it.marker && (it.marker.length === 1 || head.indexOf(it.marker + " ") === 0) &&
+          head.replace(/ /g, "").slice(-compact.length) === compact) { markedDone = true; }
+    }
     if (prefix.slice(-stem.length) !== stem) { continue; }
     var before = prefix.slice(0, -stem.length), prev = before.replace(/ +$/, "");
     var suffix = (it.marker.length === 1 ? " " : "| ") + it.marker;
     var explicit = it.marker && (prev === it.marker || prev.slice(-suffix.length) === suffix);
     if (!explicit && before && before.slice(-1) !== " ") { continue; }
-    if (truncated && it.marker && before.lastIndexOf(it.marker + " ") >= 0 &&
-        !/[.;|]/.test(before.slice(before.lastIndexOf(it.marker + " ") + it.marker.length))) { explicit = true; }
+    // У длинного пункта цитата содержит лишь последние десять слов. Номер ищем
+    // от начала пункта, иначе «11.» или «См. пункт 1.» совпадут с маркером «1.».
+    var lead = before.split("| ").pop();
+    if (it.marker && /^(?:\d{1,3}|[А-Яа-яЁё])[.)] /.test(lead)) { hasMarker = true; }
+    if (truncated && it.marker && lead.indexOf(it.marker + " ") === 0 &&
+        !/[.;|]/.test(lead.slice(it.marker.length))) { explicit = true; }
     if (s.completed) { completed = true; if (explicit) { markedDone = true; } continue; }
     if (explicit) {
       if (marked) { return "ambiguous"; }
@@ -222,13 +231,26 @@ function kPoint(signs, it) {
   return duplicate || (plain && hasMarker) ? "ambiguous" : plain;
 }
 
+function kWholeQuote(t, it) {
+  // «20мм» не должно менять «120мм» или «20ммоль» при обновлении исходника.
+  try {
+    var chars = t.parentStory.characters, end = t.index + it.quote.length;
+    var raw = chars.itemByRange(Math.max(0, t.index - 1), Math.min(chars.length - 1, end)).contents;
+    if (typeof raw !== "string") { raw = raw.join(""); }
+    var pair = /[\wА-Яа-яЁё][\wА-Яа-яЁё]/;
+    if (t.index && pair.test(raw.slice(0, 2))) { return false; }
+    if (end < chars.length && (pair.test(raw.slice(-2)) || (it.point && !/\s$/.test(raw)))) { return false; }
+    return true;
+  } catch (e) { return false; }
+}
+
 function kTarget(doc, it) {
   var matches = kCandidates(doc, it.quote), q = null, i;
   if (!matches.length) { return null; }
   for (i = 0; i < matches.length; i++) {
     var t = matches[i];
     if ((matches.length > 1 || (it.point && it.marker)) && !kHasMarker(t, it.marker)) { continue; }
-    if (q || String(t.contents) !== it.quote) { return "ambiguous"; }
+    if (q || String(t.contents) !== it.quote || !kWholeQuote(t, it)) { return "ambiguous"; }
     q = t;
   }
   if (!q) { return "ambiguous"; }

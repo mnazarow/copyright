@@ -1244,6 +1244,10 @@ def _job_info(jid):
         job["verify"] = {k: state["verify"].get(k) for k in ("ok", "passed", "total", "files")}
         job["findings_list"] = state["findings"]
         job["coverage"] = state.get("coverage")
+        pf = state.get("preflight") or {}
+        if "ocr_disabled" in pf:  # Старые отчеты объединяли отключенный OCR и отсутствие текста.
+            job["ocr"] = {k: pf.get("ocr_" + k, []) for k in ("done", "failed", "skipped", "disabled")}
+            job["ocr"]["empty"] = pf.get("empty", [])
         if job["report_dirty"]:
             job["verify"] = None
     return job

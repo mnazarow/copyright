@@ -109,7 +109,7 @@ def compare(a, b):
     ja, jb = core.get_job(a), core.get_job(b)
     if not (ja and jb and ja["status"] == jb["status"] == "done"):
         return None
-    key = ("lang", a, b, PairCache.stamp(core.job_dir(a), ("dump.json",)), PairCache.stamp(core.job_dir(b), ("dump.json",)),
+    key = ("lang", a, b, PairCache.stamp(core.job_dir(a)), PairCache.stamp(core.job_dir(b)),
            ja.get("name"), jb.get("name"), core.edit_generation(ja), core.edit_generation(jb))
     return _cache.get(key, lambda: _compare(a, b, ja, jb))
 
@@ -134,13 +134,18 @@ def _compare(a, b, ja, jb):
     labels = {"units": "значения с единицами", "models": "обозначения изделий", "numbers": "числа"}
     for r in rows:
         r["label"] = labels[r["kind"]]
-    return {"a": {"id": a, "name": ja["name"], "pages": len(pa), "lang": la},
-            "b": {"id": b, "name": jb["name"], "pages": len(pb), "lang": lb},
+    unread_a = [n for n, text in enumerate(pa, 1) if not text.strip()]
+    unread_b = [n for n, text in enumerate(pb, 1) if not text.strip()]
+    return {"a": {"id": a, "name": ja["name"], "pages": len(pa), "lang": la, "unread_pages": unread_a},
+            "b": {"id": b, "name": jb["name"], "pages": len(pb), "lang": lb, "unread_pages": unread_b},
             "by_page": by_page, "rows": rows, "totals": dict(totals),
-            "ok": not rows, "same_lang": la == lb}
+            "ok": not (rows or unread_a or unread_b), "same_lang": la == lb}
 
 
 def rows_csv(res):
     yield ["Страница", "Что", f"Только в № {res['a']['id']}", f"Только в № {res['b']['id']}"]
+    for doc in (res["a"], res["b"]):
+        for page in doc["unread_pages"]:
+            yield [page, f"№ {doc['id']}, страница не прочитана", "", ""]
     for r in res["rows"]:
         yield [r["page"] or "весь документ", r["label"], "; ".join(r["only_a"]), "; ".join(r["only_b"])]

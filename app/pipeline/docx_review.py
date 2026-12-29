@@ -53,7 +53,8 @@ def _runs(p):
 
 SIMPLE_CHILDREN = {qn("w:rPr"), W_T}
 INLINE_CHILDREN = SIMPLE_CHILDREN | {qn("w:br"), qn("w:cr"), qn("w:tab"), qn("w:softHyphen"), qn("w:noBreakHyphen")}
-TEXT_NODES = {W_R, FIELD, qn("w:ins"), qn("w:del"), qn("w:moveFrom"), qn("w:moveTo")}
+TEXT_NODES = {W_R, FIELD, qn("w:ins"), qn("w:del"), qn("w:moveFrom"), qn("w:moveTo"),
+              qn("w:sdt"), qn("w:smartTag"), qn("w:customXml")}
 
 
 def _field_runs(body):
@@ -86,7 +87,7 @@ def _text(r, line_break=" "):
     if r.tag == FIELD:
         return "".join(t.text or "" for t in r.iter(W_T))
     if r.tag != W_R:
-        # Не склеивать текст по краям вставки или удаления в ложное совпадение.
+        # Не склеивать текст по краям правок и вложенных объектов в ложное совпадение.
         return "\uFFFC"
     out = []
     for k in r:
@@ -194,6 +195,13 @@ def _find(texts, quote, marker=""):
             # После ручной замены слов в пункте по-прежнему важна его нумерация.
             lines = "".join(_text(r, "\n") for r in _runs(p))
         while i >= 0:
+            # Цитата «20мм» могла остаться только внутри «120мм» или «20ммоль».
+            end = i + len(quote)
+            if (re.fullmatch(r"\w\w", text[max(0, i - 1):i + 1])
+                    or re.fullmatch(r"\w\w", text[end - 1:end + 1])
+                    or (marker and end < len(text) and not text[end].isspace())):
+                i = text.find(quote, i + 1)
+                continue
             if first is None:
                 first = p, i
             else:
@@ -263,7 +271,14 @@ def _point_target(signs, quote, marker):
         return None
     marked, plain, completed = {}, {}, False
     truncated = len(stem.split()) >= 10  # layout._ending оставляет последние десять слов.
+    compact = (marker or "") + stem.replace(" ", "")
     for p, pos, text, end in signs:
+        # При повторном запуске «5л.» уже могло стать «5 л;». Совпадение без
+        # пробелов только запрещает замену, но не определяет место для записи.
+        if marker and text[end] == ";" and not text.endswith(stem, 0, end):
+            head = text[max(0, end - 2 * len(compact)):end].rsplit("| ", 1)[-1]
+            if (len(marker) == 1 or head.startswith(marker + " ")) and head.replace(" ", "").endswith(compact):
+                return None
         # В новой редакции исходника «Код 5.» мог стать «Код 5.6.».
         if text[end + 1:end + 2] not in ("", " ") or not text.endswith(stem, 0, end):
             continue
@@ -272,7 +287,7 @@ def _point_target(signs, quote, marker):
         explicit = marker and (before == marker or before.endswith((" " if len(marker) == 1 else "| ") + marker))
         if not explicit and prefix and not prefix.endswith(" "):
             continue  # цитата оказалась концом другого слова
-        if truncated and marker and before.startswith(marker + " "):
+        if truncated and marker and before.rsplit("| ", 1)[-1].startswith(marker + " "):
             explicit = True
         if not explicit and marker and (not before or truncated) and _numbered(p):
             explicit = True

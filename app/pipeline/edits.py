@@ -22,7 +22,7 @@ def apply(src, edits):
 def plan(f):
     """Только однозначные операции, воспроизводящие результат отчета. Иначе — примечание."""
     # Физический перенос PDF может отсутствовать в Word. Сам дефис иногда является частью слова.
-    if f.get("manual") or f.get("rule") in ("line_break", "designation_break"):
+    if f.get("ocr") or f.get("manual") or f.get("rule") in ("line_break", "designation_break"):
         return []
     if f.get("type") == AUTHOR or f.get("fix") in (None, "", "—"):
         return []

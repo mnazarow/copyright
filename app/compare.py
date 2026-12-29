@@ -19,18 +19,23 @@ from .pipeline.preflight import has_text
 SKIP_RULES = ("batch", "candidate")
 
 
-def page_texts(jid, *, headers=True):
+def page_texts(jid, *, headers=True, state=None):
     """Без текста обеих версий нельзя объявлять ошибки исправленными."""
     try:
-        dump = batch.load_dump(jid)
+        if state is None:
+            state = core.load_state(jid)
+            reports.validate_state(state)
+        dump = batch.load_dump(jid, expected=state.get("dump_sha256"))
+        lines = (dump or {}).get("lines", [])
+        if state.get("pages", len(lines)) != len(lines):
+            return []
+        unread = set(state.get("coverage", {}).get("unread_pages", []))
         pages = []
-        for pg in (dump or {}).get("lines", []):
-            # Даже после OCR на странице иногда остается только номер.
-            page = dict(pg, ocr=False)
-            if not headers:
-                page.update(head=[], foot=[])
+        for pg in lines:
+            # На непрочитанном скане могут остаться заголовок и подписи к иллюстрациям.
+            page = pg if headers else dict(pg, head=[], foot=[])
             text = page.get("head", []) + [ln["text"] for ln in page["lines"]] + page.get("foot", [])
-            pages.append(" ".join(text) if has_text(page) else "")
+            pages.append(" ".join(text) if pg["pdf_page"] not in unread and has_text(page) else "")
     except (OSError, ValueError, TypeError):
         return []
     return pages if any(line.strip() for line in pages) else []
@@ -102,7 +107,7 @@ def _compare(a, b, ja, jb):
         reports.validate_state(sb)
     except reports.Conflict:
         return None
-    ta, tb = page_texts(a), page_texts(b)
+    ta, tb = page_texts(a, state=sa), page_texts(b, state=sb)
     if not ta or not tb:
         return None
     fa = [f for f in sa["findings"] if f.get("status") != "rejected" and f.get("rule") not in SKIP_RULES]
@@ -115,7 +120,9 @@ def _compare(a, b, ja, jb):
     # три прохода: точная пара (правило, ошибка, исправление) → (правило, ошибка) → только ошибка:
     # ИИ и LanguageTool от запуска к запуску формулируют исправление по-разному
     keys = (key, lambda f: (f.get("rule") or "", _fragment(f)), _fragment)
-    pending = list(fa)
+    # Повтор на непрочитанной странице не должен перехватить пару с читаемой страницы.
+    unread = {n for n, text in enumerate(tb, 1) if not text.strip()}
+    pending = sorted(fa, key=lambda f: f["page"] in unread)
     for kf in keys:
         idx = {}
         for x in fb:
@@ -132,7 +139,7 @@ def _compare(a, b, ja, jb):
                 rest.append(f)
         pending = rest
     for f in pending:
-        if 1 <= f["page"] <= len(tb) and not tb[f["page"] - 1].strip():
+        if f["page"] in unread:
             unverified.append({"old": f})
         elif still_there(f, raw_b, text_b, flat_b):
             hidden.append({"old": f})

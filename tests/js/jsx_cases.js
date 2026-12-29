@@ -103,6 +103,23 @@ module.exports = (indesign, coverageMap) => {
     assert.ok(out.conditions.every(c => c.name === 'Корректор: проверить'));
   });
 
+  for (const original of ['120мм', '20ммоль', 'A20мм', '20мм2', '20мм.']) {
+    scenario([original], [edit('20мм', '20 мм', {quote:'20мм'})], ({ctx}, text) => {
+      ctx.kMain();
+      assert.deepEqual(text(), [original === '20мм.' ? '20 мм.' : original]);
+    });
+  }
+  scenario(['1. Код 5.6.'], [edit('Код 5.', 'Марка 5;', {quote:'Код 5.', marker:'1.', point:true})], ({ctx}, text) => {
+    ctx.kMain();
+    assert.deepEqual(text(), ['1. Код 5.6.']);
+  });
+  scenario(['Размер 20мм.'], [edit('20мм', '20 мм', {quote:'20мм'})], ({ctx, stories, out}, text) => {
+    stories[0].characters.itemByRange = () => { throw new Error('нельзя проверить соседние символы'); };
+    ctx.kMain();
+    assert.deepEqual(text(), ['Размер 20мм.']);
+    assert.match(out.log, /несколько похожих мест/);
+  });
+
   scenario(['Насос 20кг. Бак 10л.'], [
     edit('Насос 20кг', 'Помпа 30 кг'), edit('асос', 'осос'), edit('20кг', '20 кг'), edit('10л', '10 л')
   ], ({ctx, out}, text) => {
@@ -150,6 +167,8 @@ module.exports = (indesign, coverageMap) => {
     ['• Слить; Слить.', 'Слить.', 'already'],
     ['Слить;', 'Слить.', 'already'],
     ['• Залить 5 л;', 'Залить 5л.', 'already'],
+    ['• Залить 5 л;\r• Снять крышку;\r• Залить 5л.', 'Залить 5л.', null],
+    ['11. Залить 5 л;\r1. Залить 5л.', 'Залить 5л.', '11. Залить 5 л;\r1. Залить 5л;', '1.'],
     ['• Проверить  бак. • Запустить.', 'Запустить.', '• Проверить  бак. • Запустить;'],
     ['• Подклю\u00adчить. Завершить.', 'Подключить.', '• Подклю\u00adчить; Завершить.'],
     ['• Уровень 12\u202fмм.', 'Уровень 12мм.', '• Уровень 12\u202fмм;'],
@@ -157,6 +176,9 @@ module.exports = (indesign, coverageMap) => {
     ['• Предыдущий. Далее текст.', 'текст.', null],
     ['Предмет.', 'мет.', 'missing'],
     ['• Код 5.6.', 'Код 5.', 'missing'],
+    ...['11.', '2.', 'См. пункт 1.'].map(marker => [
+      marker + ' Монтировать на заводе при температуре воздуха не ниже нуля градусов Цельсия.',
+      'на заводе при температуре воздуха не ниже нуля градусов Цельсия.', null, '1.']),
     ['• Проверить...\rПроверить.', 'Проверить.', null],
     ['• Монтировать на заводе при температуре воздуха не ниже нуля градусов Цельсия.',
       'на заводе при температуре воздуха не ниже нуля градусов Цельсия.',
@@ -277,7 +299,11 @@ module.exports = (indesign, coverageMap) => {
   });
   scenario(['А Б'], [edit('А', 'а', {quote: 'А'}), edit('Б', '')], ({ctx, doc, out, stories}, text) => {
     // Макет разрешает замену, но не выдаёт новый диапазон и запрещает заметки.
-    stories[0].characters.itemByRange = () => { throw new Error('диапазон недоступен'); };
+    const originalRange = stories[0].characters.itemByRange;
+    stories[0].characters.itemByRange = (a, b) => {
+      if (text()[0] === 'А Б') return originalRange(a, b);
+      throw new Error('диапазон недоступен');
+    };
     const find = doc.findText;
     doc.findText = () => {
       const hits = find();

@@ -46,9 +46,9 @@
   Частые причины описаны в разделе <a href="/docs/faq">«Вопросы и неполадки»</a>.</div>
   {% endif %}
   {% if ai_gap %}<div class="notice warn"><b>Языковая модель проверила не все страницы.</b> {{ ai_gap }}. Причины — в журнале
-    обработки (строки «ИИ ✗»). Правила проверили документ полностью. После исправления причины нажмите «Проверить заново».</div>{% endif %}
-  {% if state and state.warnings %}<div class="notice warn"><b>Часть проверок пропущена из-за ошибки:</b> {{ state.warnings|join('; ') }}.
-    Остальные проверки выполнены; подробности — в журнале обработки.</div>{% endif %}
+    обработки (строки «ИИ ✗»). После исправления причины нажмите «Проверить заново».</div>{% endif %}
+  {% if state and state.warnings %}<div class="notice warn"><b>Ограничения проверки.</b> {{ state.warnings|join('; ') }}.
+    Подробности — в журнале обработки.</div>{% endif %}
 
   {% if job_problem %}
   <div class="notice warn"><b>Не удалось открыть отчет.</b> {{ job_problem }}. Скачайте исходный файл и проверьте резервные копии перед повторным запуском.</div>
@@ -62,10 +62,26 @@
   {% endif %}
   <p id="dirty-report" class="card" {{ '' if dirty else 'hidden' }}>Решения изменились. Показатели относятся к предыдущему отчету. При скачивании или согласовании отчет обновится.</p>
   {% if state.coverage %}
-    {% if state.coverage.partial %}<p class="card"><strong>Проверка неполная.</strong>
-      {% if state.coverage.unread_pages %}Не удалось прочитать страницы {{ state.coverage.unread_pages|join(', ') }}.{% endif %}
-      {% for h in state.meta.header_lines if 'пропущен' in h|lower or 'ограничения' in h|lower or 'ии' in h|lower and 'страниц' in h|lower %}{{ h }} {% endfor %}
-    </p>{% endif %}
+    {% if state.coverage.partial %}<div class="card"><strong>Проверка неполная.</strong>
+      {% if state.coverage.unread_pages %}
+        Откройте страницы без доступного основного текста для визуальной сверки.
+        {% set pf = state.preflight or {} %}
+        {% set reasons = [('empty', 'Пустые страницы'), ('ocr_disabled', 'Распознавание выключено'),
+                          ('ocr_failed', 'Ошибка OCR'), ('ocr_skipped', 'OCR не обнаружил надежного основного текста')] %}
+        {% macro page_links(pages) -%}
+          {% for p in pages %}<a class="pgx" data-page="{{ p }}" href="/job/{{ job.id }}/page/{{ p }}.png">стр. {{ p }}</a>{{ ', ' if not loop.last }}{% endfor %}
+        {%- endmacro %}
+        {% set known = pf.get('empty', []) + pf.get('ocr_disabled', []) + pf.get('ocr_failed', []) + pf.get('ocr_skipped', []) if 'ocr_disabled' in pf else [] %}
+        {% set other = state.coverage.unread_pages|reject('in', known)|list %}
+        <ul>
+        {% for key, reason in reasons if pf.get(key) and 'ocr_disabled' in pf %}
+          <li>{{ reason }} — {{ page_links(pf[key]) }}</li>
+        {% endfor %}
+        {% if other %}<li>Без основного текста — {{ page_links(other) }}</li>{% endif %}
+        </ul>
+      {% endif %}
+      {% for h in state.meta.header_lines if 'пропущен' in h|lower or 'ии' in h|lower and 'страниц' in h|lower %}{{ h }} {% endfor %}
+    </div>{% endif %}
     <p class="muted">Найдено {{ state.coverage.found }}, включено в отчет {{ state.coverage.included }}, исключено {{ state.coverage.excluded }}.</p>
   {% endif %}
   <div class="kpis">
